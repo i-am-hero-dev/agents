@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // Conn is an attached controller. Read records with Next; send commands
@@ -20,58 +21,89 @@ type Conn struct {
 
 	c net.Conn
 
-	wmu sync.Mutex // one request line at a time
-	enc *json.Encoder
+	wsem chan struct{} // one request line at a time; a channel so ctx can abandon the wait
+	enc  *json.Encoder
 
 	mu       sync.Mutex
-	recs     []Record      // read but not yet taken by Next; never bounded, so
-	notify   chan struct{} // answers are never stuck behind unread records
+	recs     []Record // read but not yet taken by Next, at most maxQueue
+	maxQueue int
+	notify   chan struct{}
 	waiting  map[string]chan message
 	err      error // why the connection ended
 	detached bool  // Close was called
 	done     chan struct{}
 }
 
+// DefaultMaxQueue is how many records a Conn holds for Next by default.
+const DefaultMaxQueue = 1 << 16
+
+// AttachOptions tune Attach.
+type AttachOptions struct {
+	// MaxQueue caps the records read but not yet taken by Next (0:
+	// DefaultMaxQueue). Answers to commands are read past them, so they are
+	// never stuck behind unread records; a controller that lets the queue
+	// fill is disconnected with ErrBehind and re-attaches from its last seq.
+	MaxQueue int
+}
+
 // Attach connects to the keeper in dir and receives every record with
 // seq > after (after = 0: from the start). It fences any controller attached
-// before.
+// before. A cursor past the journal's end is a *CursorError and fences
+// nothing.
 func Attach(ctx context.Context, dir string, after int64) (*Conn, error) {
+	return AttachWith(ctx, dir, after, AttachOptions{})
+}
+
+// AttachWith is Attach with options.
+func AttachWith(ctx context.Context, dir string, after int64, opt AttachOptions) (*Conn, error) {
+	if opt.MaxQueue <= 0 {
+		opt.MaxQueue = DefaultMaxQueue
+	}
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", filepath.Join(dir, fileSock))
 	if err != nil {
 		return nil, fmt.Errorf("keeper: attach: %w", err)
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.SetDeadline(dl)
+	// The handshake ends when ctx does, with or without a deadline.
+	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	fail := func(err error) (*Conn, error) {
+		c.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("keeper: attach: %w", ctx.Err())
+		}
+		return nil, err
 	}
 	enc := json.NewEncoder(c)
 	if err := enc.Encode(request{Op: "attach", V: Version, After: after}); err != nil {
-		c.Close()
-		return nil, fmt.Errorf("keeper: attach: %w", err)
+		return fail(fmt.Errorf("keeper: attach: %w", err))
 	}
 	br := bufio.NewReaderSize(c, 64*1024)
 	dec := json.NewDecoder(br)
 	var hello message
 	if err := dec.Decode(&hello); err != nil {
-		c.Close()
-		return nil, fmt.Errorf("keeper: attach: %w", err)
+		return fail(fmt.Errorf("keeper: attach: %w", err))
+	}
+	if hello.T == "err" && hello.Code == CodeCursor {
+		return fail(&CursorError{After: after, Last: hello.Seq})
 	}
 	if hello.T == "err" {
-		c.Close()
-		return nil, fmt.Errorf("keeper: attach refused: %s", hello.Msg)
+		return fail(fmt.Errorf("keeper: attach refused: %s", hello.Msg))
 	}
 	if hello.T != "hello" || hello.Snapshot == nil {
-		c.Close()
-		return nil, fmt.Errorf("keeper: attach: unexpected %q", hello.T)
+		return fail(fmt.Errorf("keeper: attach: unexpected %q", hello.T))
 	}
 	if hello.V != Version {
-		c.Close()
-		return nil, fmt.Errorf("%w: keeper v%d, client v%d", ErrVersion, hello.V, Version)
+		return fail(fmt.Errorf("%w: keeper v%d, client v%d", ErrVersion, hello.V, Version))
+	}
+	if !stop() {
+		return fail(ctx.Err()) // ctx ended just now; the deadline may be set
 	}
 	_ = c.SetDeadline(timeZero)
 	k := &Conn{
 		Epoch: hello.Epoch, Snapshot: *hello.Snapshot,
-		c: c, enc: enc, notify: make(chan struct{}, 1),
+		c: c, enc: enc, wsem: make(chan struct{}, 1), maxQueue: opt.MaxQueue,
+		notify:  make(chan struct{}, 1),
 		waiting: map[string]chan message{}, done: make(chan struct{}),
 	}
 	go k.read(dec)
@@ -90,8 +122,15 @@ func (k *Conn) read(dec *json.Decoder) {
 		case "rec":
 			if m.Rec != nil {
 				k.mu.Lock()
-				k.recs = append(k.recs, *m.Rec)
+				full := len(k.recs) >= k.maxQueue
+				if !full {
+					k.recs = append(k.recs, *m.Rec)
+				}
 				k.mu.Unlock()
+				if full {
+					err = ErrBehind // the records already queued stay for Next
+					return
+				}
 				k.wake()
 			}
 		case "ack", "err":
@@ -135,11 +174,9 @@ func (k *Conn) wake() {
 
 var errDetached = errors.New("keeper: detached")
 
-// Next returns the next record. Records the keeper sends are queued in
-// memory without a limit until Next takes them (so answers to commands are
-// never stuck behind them): a controller that stops reading grows it. When the connection ends it returns the
-// reason: ErrFenced, or the read error (the agent's exit comes before it as
-// a KindExit record).
+// Next returns the next record. When the connection ends it returns, after
+// the records still queued, the reason: ErrFenced, ErrBehind, or the read
+// error (the agent's exit comes before it as a KindExit record).
 func (k *Conn) Next(ctx context.Context) (Record, error) {
 	for {
 		k.mu.Lock()
@@ -208,11 +245,32 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 	k.waiting[r.ID] = ch
 	k.mu.Unlock()
 
-	k.wmu.Lock()
+	// Not sent yet: ctx may still take it back, with a plain ErrCanceled.
+	select {
+	case k.wsem <- struct{}{}:
+	case <-ctx.Done():
+		k.forget(r.ID)
+		return 0, false, fmt.Errorf("%w: %w", ErrCanceled, ctx.Err())
+	case <-k.done:
+		k.forget(r.ID)
+		return 0, false, k.Err()
+	}
+	if ctx.Err() != nil {
+		<-k.wsem
+		k.forget(r.ID)
+		return 0, false, fmt.Errorf("%w: %w", ErrCanceled, ctx.Err())
+	}
+	// Once bytes may have left, the outcome is the keeper's: a write cut by
+	// ctx ruins the stream, so the connection is closed and it is uncertain.
+	stop := context.AfterFunc(ctx, func() { _ = k.c.SetWriteDeadline(time.Unix(1, 0)) })
 	err := k.enc.Encode(r)
-	k.wmu.Unlock()
+	if !stop() {
+		err = errors.Join(err, ctx.Err())
+	}
+	<-k.wsem
 	if err != nil {
 		k.forget(r.ID)
+		_ = k.c.Close()
 		return 0, false, ErrUncertain
 	}
 	select {

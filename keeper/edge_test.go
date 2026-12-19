@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -99,7 +98,8 @@ func TestUncertainOnContextAndClose(t *testing.T) {
 	c := attach(t, dir, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := c.Write(ctx, "u", "echo:x"); !errors.Is(err, ErrUncertain) {
+	// A command whose context ended before it was sent is not uncertain.
+	if _, _, err := c.Write(ctx, "u", "echo:x"); !errors.Is(err, ErrCanceled) || errors.Is(err, ErrUncertain) {
 		t.Fatalf("cancelled: %v", err)
 	}
 	c.Close()
@@ -110,7 +110,8 @@ func TestUncertainOnContextAndClose(t *testing.T) {
 		t.Fatal("next on a closed conn")
 	}
 	time.Sleep(200 * time.Millisecond) // the uncertain write may still reach the agent and echo
-	c2 := attach(t, dir, 1<<40)        // nothing to replay
+	last := attach(t, dir, 0).Snapshot.LastSeq
+	c2 := attach(t, dir, last) // nothing to replay
 	nctx, ncancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer ncancel()
 	if _, err := c2.Next(nctx); !errors.Is(err, context.DeadlineExceeded) {
@@ -118,18 +119,8 @@ func TestUncertainOnContextAndClose(t *testing.T) {
 	}
 }
 
-// Only the newest command ids are kept for dedup.
-func TestRecentCommandsAreBounded(t *testing.T) {
-	k := &keeper{cmds: map[string]*outcome{}}
-	for i := 0; i < recentCommands+5; i++ {
-		k.remember(fmt.Sprint(i), &outcome{seq: int64(i)})
-	}
-	if len(k.cmds) != recentCommands {
-		t.Fatalf("%d ids kept", len(k.cmds))
-	}
-	if _, ok := k.cmds["0"]; ok {
-		t.Fatal("the oldest id was kept")
-	}
+// The nop tracker tracks nothing; the empty name picks it.
+func TestNopTracker(t *testing.T) {
 	var n nopTracker
 	n.Out(1, nil)
 	n.In(nil)

@@ -72,8 +72,10 @@ func (c *Config) defaults() {
 	}
 }
 
-// recentCommands is how many command ids the keeper remembers for dedup.
-const recentCommands = 1024
+// snapshotCommands is how many of the newest carried-out ids a snapshot
+// lists. Dedup itself keeps every id for the keeper's life: each one is a
+// journal record too, so the journal quota bounds them.
+const snapshotCommands = 1024
 
 // maxAttachLine caps the first message of a connection, read before the
 // peer is known to be a controller.
@@ -227,7 +229,7 @@ func Run(ctx context.Context, cfg Config) error {
 	stdoutR.Close()
 	stderrR.Close()
 	k.stopStdin()
-	k.finish(state, werr)
+	ferr := k.finish(state, werr)
 
 	select {
 	case <-time.After(cfg.Linger):
@@ -239,7 +241,7 @@ func Run(ctx context.Context, cfg Config) error {
 		k.ctl = nil
 	}
 	k.mu.Unlock()
-	return nil
+	return ferr
 }
 
 func prepareDir(dir string) error {
@@ -389,8 +391,11 @@ func (k *keeper) settleLocked(o *outcome, code, msg string) {
 	close(o.done)
 }
 
-// finish writes exit.json, then the exit record.
-func (k *keeper) finish(state *os.ProcessState, werr error) {
+// finish writes exit.json, then the exit record. It reports a failure of
+// either: a supervisor must not take a missing terminal status for a run that
+// is still going. When the record cannot be journaled, the controller is
+// disconnected, so it re-attaches and finds the exit in the snapshot.
+func (k *keeper) finish(state *os.ProcessState, werr error) error {
 	e := &Exit{Code: 0, Time: time.Now().UTC()}
 	switch {
 	case werr != nil:
@@ -406,13 +411,23 @@ func (k *keeper) finish(state *os.ProcessState, werr error) {
 		e.Reason = k.reason
 	}
 	b, _ := json.Marshal(e)
-	_ = writeFileAtomic(k.cfg.Dir, fileExit, b) // before the record: whoever sees it can read the file
+	ferr := writeFileAtomic(k.cfg.Dir, fileExit, b) // before the record: whoever sees it can read the file
+	if ferr != nil {
+		ferr = fmt.Errorf("keeper: exit.json: %w", ferr)
+	}
 	k.exit = e
 	if rec, err := k.j.append(Record{Kind: KindExit, Time: e.Time, Exit: e}); err == nil {
 		k.forwardLocked(&rec)
+	} else {
+		ferr = errors.Join(ferr, fmt.Errorf("keeper: exit record: %w", err))
+		if k.ctl != nil {
+			k.ctl.close()
+			k.ctl = nil
+		}
 	}
 	k.mu.Unlock()
 	close(k.exited)
+	return ferr
 }
 
 // endAgent terminates the agent's process group, then kills it.
@@ -504,6 +519,10 @@ func (k *keeper) handle(c *net.UnixConn) {
 	lim.n = -1
 	ctl, replay, err := k.attach(c, req.After)
 	if err != nil {
+		var ce *CursorError
+		if errors.As(err, &ce) {
+			_ = json.NewEncoder(c).Encode(message{T: "err", Code: CodeCursor, Seq: ce.Last, Msg: err.Error()})
+		}
 		c.Close()
 		return
 	}
@@ -546,6 +565,11 @@ func (o *outcome) answer(id string, dup bool) message {
 func (k *keeper) attach(c *net.UnixConn, after int64) (*ctlConn, io.Reader, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if after > k.j.last() {
+		// Checked before the current controller is fenced: a bad cursor
+		// takes nothing away from it.
+		return nil, nil, &CursorError{After: after, Last: k.j.last()}
+	}
 	k.epoch++
 	if err := writeFileAtomic(k.cfg.Dir, fileEpoch, []byte(strconv.FormatInt(k.epoch, 10))); err != nil {
 		k.epoch--
@@ -559,7 +583,9 @@ func (k *keeper) attach(c *net.UnixConn, after int64) (*ctlConn, io.Reader, erro
 		Pending: k.cfg.Tracker.Pending(), AgentPID: k.agent.Process.Pid,
 		Commands: make(map[string]int64, len(k.cmds)),
 	}
-	for id, o := range k.cmds {
+	for i := len(k.cmdOrder) - 1; i >= 0 && len(snap.Commands) < snapshotCommands; i-- {
+		id := k.cmdOrder[i]
+		o := k.cmds[id]
 		select {
 		case <-o.done:
 			if o.code == "" {
@@ -644,13 +670,11 @@ var signals = map[string]syscall.Signal{
 	SigKill:      syscall.SIGKILL,
 }
 
+// remember keeps id for the keeper's life: a resend of any id it ever saw
+// gets that outcome, never a second execution.
 func (k *keeper) remember(id string, o *outcome) {
 	k.cmds[id] = o
 	k.cmdOrder = append(k.cmdOrder, id)
-	if len(k.cmdOrder) > recentCommands {
-		delete(k.cmds, k.cmdOrder[0])
-		k.cmdOrder = k.cmdOrder[1:]
-	}
 }
 
 func (k *keeper) checkPeer(c *net.UnixConn) error {

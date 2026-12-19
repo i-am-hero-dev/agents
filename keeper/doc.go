@@ -70,7 +70,17 @@
 // dup=true (an ack or the same error) and nothing is written twice: a controller that lost its
 // connection before the ack resends with the same id, or reads the outcome
 // from the snapshot of its next attach. Without either, the outcome of that
-// write is uncertain (ErrUncertain); never retry it with a new id.
+// write is uncertain (ErrUncertain); never retry it with a new id. The
+// keeper keeps every id for its whole life (each is a journal record, so the
+// journal quota bounds them): a resend is safe at any time while the keeper
+// runs. A command whose context ended before any byte was sent is
+// ErrCanceled, not uncertain.
+//
+// Attach with a cursor past the journal's last seq is refused with
+// {"t":"err","code":"cursor","seq":<last>} (CursorError) and fences
+// nothing. A controller holds at most AttachOptions.MaxQueue records it has
+// not taken; past that it is disconnected (ErrBehind) and re-attaches from
+// the last seq it took.
 //
 // Snapshot.Commands lists only ids carried out; an id that is absent may
 // still be queued or may have failed, so the only safe move is to resend it
@@ -87,6 +97,9 @@
 // called setsid is not recognised).
 //
 // When the agent exits the keeper writes exit.json, journals "exit", and
+// Run returns an error if either could not be stored. A run with neither
+// is in an unknown state: a supervisor must not take it as interrupted and
+// replay anything into it. The keeper
 // keeps serving attaches for Config.Linger so a controller can read the
 // rest; then it ends. The directory stays for the controller to read and
 // remove.

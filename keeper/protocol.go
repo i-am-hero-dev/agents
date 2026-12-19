@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -103,6 +104,9 @@ const (
 	// CodeFailed: the command was journaled but not carried out (a stdin
 	// write failed, stdin was closed, the signal failed).
 	CodeFailed = "failed"
+	// CodeCursor: the attach cursor is past the end of the journal (seq
+	// holds the last seq).
+	CodeCursor = "cursor"
 )
 
 var (
@@ -116,6 +120,13 @@ var (
 	// command, so whether it reached the agent is unknown. Resend it with the
 	// same id after a new attach, or look it up in Snapshot.Commands.
 	ErrUncertain = errors.New("keeper: command outcome unknown")
+	// ErrBehind: the controller did not take records fast enough and
+	// Attach's MaxQueue filled; the connection was dropped. Re-attach from
+	// the last seq taken and resend uncertain commands with their ids.
+	ErrBehind = errors.New("keeper: controller fell behind")
+	// ErrCanceled: the command was not sent (its context ended first); it
+	// may be sent again with the same id.
+	ErrCanceled = errors.New("keeper: command not sent")
 	// ErrVersion: the keeper speaks another protocol version.
 	ErrVersion = errors.New("keeper: protocol version mismatch")
 )
@@ -126,3 +137,11 @@ const (
 	SigTerminate = "terminate"
 	SigKill      = "kill"
 )
+
+// CursorError: an attach asked for records after a seq the journal does
+// not have yet. Nothing was fenced.
+type CursorError struct{ After, Last int64 }
+
+func (e *CursorError) Error() string {
+	return fmt.Sprintf("keeper: cursor %d is past the journal's last seq %d", e.After, e.Last)
+}
