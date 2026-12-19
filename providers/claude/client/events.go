@@ -72,6 +72,13 @@ type Event struct {
 	// consumer that records the last Seq it handled re-attaches with it as
 	// Config.Committed and gets every later event once.
 	Seq int64
+	// Keeper is the KeeperID of the keeper whose journal Seq numbers.
+	Keeper string
+	// PriorCost is set on the first event after EventStarted of a process
+	// taken over from a keeper: the process's total_cost_usd as of its last
+	// result not emitted (Config.Committed), so a consumer measures the
+	// next turn's cost from it, not from 0.
+	PriorCost float64
 
 	epoch   int64 // EventStream: results read before this line (see Client.results)
 	taken   int64 // EventStream: echoes read before this line

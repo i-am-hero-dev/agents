@@ -75,6 +75,18 @@ type Event struct {
 	// Raw is the provider's own record of the event (for Claude: the
 	// stream-json line), for a UI that wants more than the neutral fields.
 	Raw json.RawMessage `json:"raw,omitempty"`
+	// Source names where the event came from when the agent runs behind a
+	// keeper: the same Source is the same event, also when a later host
+	// replays it. A consumer deduplicates by it and commits it (Host.Commit).
+	Source *Source `json:"source,omitempty"`
+}
+
+// Source is an event's place in a keeper's journal: the keeper, the line's
+// seq, and which of the events made from that line (Part, from 0).
+type Source struct {
+	Keeper string `json:"keeper"`
+	Seq    int64  `json:"seq"`
+	Part   int    `json:"part,omitempty"`
 }
 
 // ToolCall is a tool call (EventToolUse) or its result (EventToolResult).

@@ -1,0 +1,462 @@
+package claudehost
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/agent"
+	"github.com/i-am-hero-dev/agents/host"
+	"github.com/i-am-hero-dev/agents/internal/fakeapi"
+	"github.com/i-am-hero-dev/agents/keeper"
+	"github.com/i-am-hero-dev/agents/providers/claude/client"
+	"github.com/i-am-hero-dev/agents/transport"
+)
+
+// The test binary is also the keeper (AGENTS_TEST_KEEPER) and the host
+// that the tests kill (AGENTS_TEST_HOST).
+func TestMain(m *testing.M) {
+	switch {
+	case os.Getenv("AGENTS_TEST_KEEPER") == "1":
+		os.Exit(keeper.Main(os.Args[1:], os.Stderr))
+	case os.Getenv("AGENTS_TEST_HOST") != "":
+		os.Exit(childHost())
+	}
+	os.Exit(m.Run())
+}
+
+// hostSetup is what a host process (the child, or the test after it) needs.
+type hostSetup struct {
+	Registry  string   `json:"registry"`
+	KeeperDir string   `json:"keeper_dir"`
+	WorkDir   string   `json:"workdir"`
+	Env       []string `json:"env"`
+	Consumer  string   `json:"consumer"` // file the consumer appends events to
+	// The child crashes (os.Exit, nothing cleaned up) at event number
+	// CrashAt: "before" it writes it, "write" after writing it and before
+	// Commit, "commit" after Commit. Empty: it runs until killed.
+	CrashAt   int    `json:"crash_at"`
+	CrashWhen string `json:"crash_when"`
+	Prompt    string `json:"prompt"`
+}
+
+func (hs hostSetup) open(t testing.TB) *host.Host {
+	reg, err := host.OpenRegistry(hs.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := host.New(host.Config{Registry: reg, Open: hs.opener()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range h.LoadErrors() {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func (hs hostSetup) opener() host.Opener {
+	exe, _ := os.Executable()
+	return func(spec host.Spec) (host.Session, error) {
+		return Open(Config{SessionConfig: client.SessionConfig{
+			Config: client.Config{
+				Model: "haiku", WorkDir: hs.WorkDir, Env: hs.Env,
+				PermissionMode: "bypassPermissions",
+			},
+			ID: spec.ID, Existing: spec.Existing,
+			Keeper: &transport.Keeper{
+				KeeperArgv: []string{exe}, Env: []string{"AGENTS_TEST_KEEPER=1"},
+				Dir: hs.KeeperDir, Tracker: "claude", Linger: 2 * time.Second,
+			},
+			Committed: CommittedFrom(spec.Committed),
+		}})
+	}
+}
+
+// consumed is one line of the consumer file.
+type consumed struct {
+	Source *agent.Source   `json:"source"`
+	Kind   agent.EventKind `json:"kind"`
+	Text   string          `json:"text,omitempty"`
+}
+
+// consume follows session id from host seq after, writing every event to
+// the consumer file and committing it, the way a hub does. It returns at
+// the turn end or when ctx ends; crash makes it exit the process at a set
+// point.
+func consume(ctx context.Context, h *host.Host, id string, after int64, file string, crash func(n int, when string)) error {
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	s, err := h.Get(id)
+	if err != nil {
+		return err
+	}
+	if after < 0 {
+		after = oldest(s.Log()) // from the oldest event this host has
+	}
+	ch, err := s.Events(ctx, after)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for e := range ch {
+		n++
+		crash(n, "before")
+		b, _ := json.Marshal(consumed{Source: e.Source, Kind: e.Kind, Text: e.Text})
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		crash(n, "write")
+		if err := h.Commit(id, e.Seq); err != nil {
+			return err
+		}
+		crash(n, "commit")
+		if e.Kind == agent.EventTurnEnd {
+			return nil
+		}
+	}
+	return ctx.Err()
+}
+
+// childHost is a host that starts the session, sends the prompt and
+// consumes until it crashes or is killed.
+func childHost() int {
+	var hs hostSetup
+	if err := json.Unmarshal([]byte(os.Getenv("AGENTS_TEST_HOST")), &hs); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	t := &exitTB{}
+	h := hs.open(t)
+	ctx := context.Background()
+	s, err := h.Create(host.Spec{})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	info := struct{ ID string }{s.ID()}
+	if err := h.Send(ctx, info.ID, hs.Prompt); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	crash := func(n int, when string) {
+		if n == hs.CrashAt && when == hs.CrashWhen {
+			os.Exit(3) // a crash: no Shutdown, no detach
+		}
+	}
+	if err := consume(ctx, h, info.ID, 0, hs.Consumer, crash); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	time.Sleep(time.Hour) // the test kills it
+	return 0
+}
+
+// exitTB is the bit of testing.TB that hostSetup.open needs, in the child.
+type exitTB struct{ testing.TB }
+
+func (exitTB) Fatal(args ...any) { fmt.Fprintln(os.Stderr, args...); os.Exit(2) }
+
+// slowModel answers a prompt with a Bash call that takes a while, then
+// text; so a turn is still running when the host dies.
+func slowModel(r fakeapi.Request) fakeapi.Reply {
+	for _, m := range r.Messages {
+		if len(m.ToolResults) > 0 {
+			return fakeapi.Text("DONE: the command finished")
+		}
+	}
+	return fakeapi.Tool("Bash", map[string]any{"command": "sleep 2; echo slept", "description": "wait"})
+}
+
+func readConsumed(t *testing.T, file string) []consumed {
+	t.Helper()
+	f, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out []consumed
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<24)
+	for sc.Scan() {
+		var c consumed
+		if err := json.Unmarshal(sc.Bytes(), &c); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func srcKey(s *agent.Source) string {
+	if s == nil {
+		return ""
+	}
+	return s.Keeper + "/" + strconv.FormatInt(s.Seq, 10) + "/" + strconv.Itoa(s.Part)
+}
+
+// keptRun starts a child host on a fresh setup and returns it with the
+// setup, once the child has exited (crash) or, when kill is set, once it
+// consumed the tool call and was killed.
+func keptRun(t *testing.T, crashAt int, when string, kill bool) hostSetup {
+	t.Helper()
+	if _, err := exec.LookPath("claude"); err != nil {
+		t.Skip("claude binary not on PATH")
+	}
+	home := t.TempDir()
+	srv := fakeapi.Start(t, slowModel)
+	t.Cleanup(func() {
+		if len(srv.Requests()) == 0 {
+			t.Error("claude never reached the fake API")
+		}
+	})
+	base, err := os.MkdirTemp("/tmp", "kh") // a unix socket path is short on macOS
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	hs := hostSetup{
+		Registry: filepath.Join(base, "reg"), KeeperDir: filepath.Join(base, "k"),
+		WorkDir: t.TempDir(), Env: srv.Env(home), Consumer: filepath.Join(base, "consumer.jsonl"),
+		CrashAt: crashAt, CrashWhen: when, Prompt: "Run the slow command.",
+	}
+	t.Cleanup(func() { // the agent outlives its hosts by design; not this test
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if c, err := keeper.Attach(ctx, hs.KeeperDir, 0); err == nil {
+			_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
+			c.Close()
+		}
+	})
+	b, _ := json.Marshal(hs)
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), "AGENTS_TEST_HOST="+string(b), "HOME="+home)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	deadline := time.After(2 * time.Minute)
+	if kill {
+		// Killed mid-turn: once the consumer has the tool call, while the
+		// command runs.
+	poll:
+		for {
+			select {
+			case err := <-waited:
+				t.Fatalf("the host exited before it was killed: %v\n%s", err, stderr.String())
+			case <-deadline:
+				t.Fatalf("no tool call consumed\n%s", stderr.String())
+			case <-time.After(20 * time.Millisecond):
+			}
+			if _, err := os.Stat(hs.Consumer); err != nil {
+				continue
+			}
+			for _, c := range readConsumed(t, hs.Consumer) {
+				if c.Kind == agent.EventToolUse {
+					break poll
+				}
+			}
+		}
+		_ = cmd.Process.Kill()
+		<-waited
+	} else {
+		select {
+		case err := <-waited:
+			if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 3 {
+				t.Fatalf("the host did not crash where asked: %v\n%s", err, stderr.String())
+			}
+		case <-deadline:
+			t.Fatalf("the host never crashed\n%s", stderr.String())
+		}
+	}
+	return hs
+}
+
+// finish is the next host: it takes the agent over, consumes the rest of
+// the turn, and checks the consumer saw every event of the journal once,
+// in order (repeats of uncommitted events dropped by Source), against a
+// third host that replays the whole journal.
+func finish(t *testing.T, hs hostSetup) {
+	t.Helper()
+	committed := committedOf(t, hs.Registry)
+	h := hs.open(t)
+	infos := h.List()
+	if len(infos) != 1 {
+		t.Fatalf("sessions %+v", infos)
+	}
+	id := infos[0].Spec.ID
+	if st := infos[0].State; st != agent.StateLive && st != agent.StateBusy {
+		t.Fatalf("not taken over: %s", st)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := consume(ctx, h, id, -1, hs.Consumer, func(int, string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Shutdown(ctx); err != nil { // detaches: the agent runs on
+		t.Fatal(err)
+	}
+
+	// The reference: a host with no commit point replays everything.
+	ref := hs
+	ref.Registry = hs.Registry + "-ref"
+	copyRegistry(t, hs.Registry, ref.Registry)
+	h3 := ref.open(t)
+	defer h3.Shutdown(context.Background())
+	evs := waitTurnEnd(t, h3, id)
+	var want []string
+	for _, e := range evs {
+		if e.Source != nil {
+			want = append(want, srcKey(e.Source))
+		}
+	}
+
+	seen := map[string]bool{}
+	var got []string
+	for _, c := range readConsumed(t, hs.Consumer) {
+		if c.Source == nil {
+			continue // the host's own events (started, stopped)
+		}
+		k := srcKey(c.Source)
+		if seen[k] {
+			// Delivered before the crash and not committed: a repeat. A
+			// committed event is never sent again, except the rest of the
+			// committed line (CommittedFrom replays from it).
+			if committed != nil && c.Source.Keeper == committed.Keeper && c.Source.Seq < committed.Seq {
+				t.Fatalf("committed event %s delivered again (commit point %s)", k, srcKey(committed))
+			}
+			continue
+		}
+		seen[k] = true
+		got = append(got, k)
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("consumer saw\n%v\nthe journal has\n%v", got, want)
+	}
+}
+
+func waitTurnEnd(t *testing.T, h *host.Host, id string) []agent.Event {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	s, err := h.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := s.Events(ctx, oldest(s.Log()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []agent.Event
+	for e := range ch {
+		out = append(out, e)
+		if e.Kind == agent.EventTurnEnd {
+			return out
+		}
+	}
+	t.Fatalf("no turn end in the replay: %v", ctx.Err())
+	return nil
+}
+
+// copyRegistry copies the records without the commit point.
+func copyRegistry(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.MkdirAll(to, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(from, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec host.Record
+		if err := json.Unmarshal(b, &rec); err != nil {
+			t.Fatal(err)
+		}
+		rec.Spec.Committed = nil
+		b, _ = json.Marshal(rec)
+		if err := os.WriteFile(filepath.Join(to, e.Name()), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// S4: the host is killed (SIGKILL) during a turn; the next host takes the
+// agent over and every event reaches the consumer once, in order.
+func TestKeeper_HostKilledMidTurn(t *testing.T) {
+	finish(t, keptRun(t, 0, "", true))
+}
+
+// S6: the host crashes at each acknowledgement boundary of an event: before
+// the consumer stored it, after it stored it but before the commit, and
+// after the commit. Nothing is lost, nothing is seen twice.
+func TestKeeper_CrashAtEachBoundary(t *testing.T) {
+	for _, when := range []string{"before", "write", "commit"} {
+		for _, at := range []int{2, 4} {
+			t.Run(fmt.Sprintf("%s-%d", when, at), func(t *testing.T) {
+				t.Parallel()
+				finish(t, keptRun(t, at, when, false))
+			})
+		}
+	}
+}
+
+// oldest is the cursor before the oldest event in l (a host's log goes on
+// from the seqs of the host before it).
+func oldest(l *agent.EventLog) int64 {
+	var gap *agent.GapError
+	if _, err := l.Since(0); errors.As(err, &gap) {
+		return gap.Oldest - 1
+	}
+	return 0
+}
+
+// committedOf is the commit point the crashed host left in its registry.
+func committedOf(t *testing.T, dir string) *agent.Source {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec host.Record
+		if err := json.Unmarshal(b, &rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Spec.Committed
+	}
+	return nil
+}

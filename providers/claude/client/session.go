@@ -43,6 +43,19 @@ type SessionConfig struct {
 	// Holder is written into the lock file for whoever finds it held.
 	// Default "agents pid <pid>".
 	Holder string
+
+	// Keeper, when set, runs each process through a keeper in Keeper.Dir
+	// (Keeper.Inner is replaced by Config.Transport), so the agent outlives
+	// this host: Detach leaves it running, and a later Session with the same
+	// Dir takes it over on its first start (Send, Reacquire): it replays the
+	// keeper's journal after Committed and carries on. A process this
+	// Session ran itself is not taken over again: its directory is cleared
+	// before the next start.
+	Keeper *transport.Keeper
+	// Committed returns the last journal seq of keeper keeperID (see
+	// KeeperID, Event.Keeper, Event.Seq) whose event the host handled for
+	// good; a take-over emits only the events after it. Nil: 0, everything.
+	Committed func(keeperID string) int64
 }
 
 // Session is a long-lived conversation that a host keeps open across many
@@ -61,6 +74,8 @@ type Session struct {
 	lock   *SessionLock
 	closed bool
 	idle   *time.Timer
+
+	keptDirOwned bool // under mu: a process of this Session used Keeper.Dir
 
 	hasTranscript atomic.Bool
 	lastActive    atomic.Int64 // unix nanos of the last event or Send
@@ -189,6 +204,20 @@ func (s *Session) ensure(ctx context.Context) (*Client, error) {
 		s.lock, locked = l, true
 	}
 	cfg := s.cfg.Config
+	if s.cfg.Keeper != nil {
+		c, err := s.takeOver(ctx)
+		if err != nil || c != nil {
+			if err != nil && locked {
+				_ = s.lock.Unlock()
+				s.lock = nil
+			}
+			return c, err
+		}
+		kp := *s.cfg.Keeper
+		kp.Inner = cfg.Transport
+		cfg.Transport = kp
+		s.keptDirOwned = true
+	}
 	resumed := s.hasTranscript.Load()
 	if resumed {
 		cfg.Resume = s.cfg.ID
@@ -481,4 +510,113 @@ func (s *Session) idleCheck() {
 	s.cur.Store(nil)
 	c.enqueue(Event{Kind: EventStopped, Text: "idle"})
 	_ = c.Close()
+}
+
+// takeOver attaches to the keeper a earlier host left in Keeper.Dir, on
+// the first start of this Session. It returns the client when the agent
+// still runs; nil when there is nothing to take over (the directory is then
+// empty, ready for a new keeper). An agent that exited while no host was
+// attached has its last events delivered first. Callers hold s.mu.
+func (s *Session) takeOver(ctx context.Context) (*Client, error) {
+	dir := s.cfg.Keeper.Dir
+	if s.keptDirOwned {
+		return nil, os.RemoveAll(dir) // this Session saw all of it
+	}
+	s.keptDirOwned = true
+	id := KeeperID(dir)
+	if id == "" {
+		return nil, os.RemoveAll(dir)
+	}
+	p, err := transport.Reattach(ctx, dir, 0)
+	if err != nil {
+		// No keeper serves it any more (it crashed, lingered out, or its
+		// journal broke and it ended its agent): start over.
+		return nil, os.RemoveAll(dir)
+	}
+	cfg := s.cfg.Config
+	cfg.Process = p
+	if s.cfg.Committed != nil {
+		cfg.Committed = s.cfg.Committed(id)
+	}
+	proc := s.procs + 1
+	cfg.OnEvent = func(e Event) { e.Proc = proc; s.emit(e) }
+	cfg.onRead = s.sawLine
+	cfg.startEvent = &Event{Kind: EventStarted, Resumed: true, Text: "reattached"}
+	c, err := New(ctx, cfg)
+	if err != nil {
+		_ = p.Detach()
+		return nil, err
+	}
+	s.procs = proc
+	s.hasTranscript.Store(true) // its conversation exists
+	if p.Snapshot().Running {
+		s.cur.Store(c)
+		return c, nil
+	}
+	// It ended while detached: deliver the rest of its journal, then a new
+	// process resumes the conversation.
+	select {
+	case <-c.Done():
+	case <-ctx.Done():
+		_ = c.Close()
+		return nil, ctx.Err()
+	}
+	_ = c.Close()
+	return nil, os.RemoveAll(dir)
+}
+
+// Detach leaves a kept process (SessionConfig.Keeper) running and lets go
+// of it and of the session lock: a later Session with the same Keeper.Dir
+// takes it over. Without a running kept process it is Stop.
+func (s *Session) Detach(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.cur.Load()
+	if s.cfg.Keeper == nil || c == nil || isDone(c) {
+		return s.stop(ctx, "detach")
+	}
+	s.cur.Store(nil)
+	err := c.Detach()
+	if uerr := s.lock.Unlock(); uerr != nil && err == nil {
+		err = uerr
+	}
+	s.lock = nil
+	s.keptDirOwned = false // the next start takes it over again
+	return err
+}
+
+// TakeOver attaches to a kept process an earlier host left running in
+// Keeper.Dir (see SessionConfig.Keeper) and reports whether one runs now.
+// Unlike Send or Reacquire it never starts a new process. A host calls it
+// at start, so approvals the agent asked for meanwhile reach it.
+func (s *Session) TakeOver(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, errors.New("client: session is closed")
+	}
+	if c := s.cur.Load(); c != nil && !isDone(c) {
+		return true, nil
+	}
+	if s.cfg.Keeper == nil || s.keptDirOwned {
+		return false, nil
+	}
+	locked := false
+	if s.cfg.LockDir != "" && s.lock == nil {
+		l, err := LockSession(s.cfg.LockDir, s.cfg.ID, s.cfg.Holder)
+		if err != nil {
+			return false, err
+		}
+		s.lock, locked = l, true
+	}
+	c, err := s.takeOver(ctx)
+	if c == nil && locked {
+		_ = s.lock.Unlock()
+		s.lock = nil
+	}
+	if c != nil {
+		s.lastActive.Store(time.Now().UnixNano())
+		s.armIdleLocked()
+	}
+	return c != nil, err
 }

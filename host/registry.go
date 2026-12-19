@@ -28,6 +28,9 @@ type Record struct {
 	Pending []Approval `json:"pending,omitempty"`
 	// SpentUSD is what the session's turns cost so far, over every process.
 	SpentUSD float64 `json:"spent_usd,omitempty"`
+	// Kept: the agent outlives the host (Capabilities.Keep). The next host
+	// takes it over and leaves Pending open instead of cancelling them.
+	Kept bool `json:"kept,omitempty"`
 }
 
 // Registry keeps one JSON file per session in a directory, written

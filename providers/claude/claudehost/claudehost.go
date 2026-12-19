@@ -47,6 +47,7 @@ type Session struct {
 	approvals agent.Approvals
 	onEvent   func(client.Event)
 	resume    bool   // the transport resumes a conversation in a later process
+	kept      bool   // SessionConfig.Keeper: the agent outlives this host
 	transport string // its type, for errors
 
 	mu       sync.Mutex
@@ -91,7 +92,7 @@ func Open(cfg Config) (*Session, error) {
 	if sc.ApprovalTimeout == 0 {
 		sc.ApprovalTimeout = client.NoTimeout
 	}
-	s := &Session{log: agent.NewEventLog(cfg.LogEvents, cfg.LogBytes), onEvent: sc.OnEvent, resume: caps.Resume, transport: fmt.Sprintf("%T", sc.Transport)}
+	s := &Session{log: agent.NewEventLog(cfg.LogEvents, cfg.LogBytes), onEvent: sc.OnEvent, resume: caps.Resume, kept: sc.Keeper != nil, transport: fmt.Sprintf("%T", sc.Transport)}
 	sc.CanUseTool = s.canUseTool
 	sc.OnEvent = s.emit
 	cs, err := client.OpenSession(sc)
@@ -116,6 +117,7 @@ func (s *Session) Capabilities() agent.Capabilities {
 		Resume: s.resume, Images: true, FileRefs: true, Steer: true,
 		SetModel: true, SetPermissionMode: true, Compact: true,
 		Approvals: true, Tasks: true, Release: s.resume, Cost: true,
+		Keep: s.kept,
 	}
 }
 func (s *Session) Log() *agent.EventLog      { return s.log }
@@ -309,12 +311,18 @@ func (s *Session) canUseTool(ctx context.Context, tool string, input json.RawMes
 // them across processes too).
 func (s *Session) emit(e client.Event) {
 	p := s.proc(e)
+	if e.PriorCost > p.cost {
+		p.cost = e.PriorCost // a taken-over process: its earlier turns were counted by an earlier host
+	}
 	if e.Kind == client.EventStream && e.Stream.IsAssistant() && !e.Stream.IsSubagent() {
 		if m := e.Stream.AssistantMessage(); m != nil && m.Model != "" {
 			p.model = m.Model
 		}
 	}
-	for _, he := range Convert(e) {
+	for i, he := range Convert(e) {
+		if e.Seq > 0 {
+			he.Source = &agent.Source{Keeper: e.Keeper, Seq: e.Seq, Part: i}
+		}
 		if he.Kind == agent.EventTurnEnd && he.Turn != nil {
 			he.Turn.Model = p.model // the model that wrote this turn's last reply
 			// The CLI's total_cost_usd runs over the whole process: the
@@ -483,4 +491,30 @@ func resultText(c json.RawMessage) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// TakeOver attaches to the agent an earlier host left running behind its
+// keeper (agent.Keeper); false when there is none.
+func (s *Session) TakeOver(ctx context.Context) (bool, error) {
+	ok, err := s.cs.TakeOver(ctx)
+	if ok {
+		err = s.started(err)
+	}
+	return ok, err
+}
+
+// Detach leaves a kept agent running for a later host (agent.Keeper).
+func (s *Session) Detach(ctx context.Context) error { return s.cs.Detach(ctx) }
+
+// CommittedFrom is SessionConfig.Committed for the Source a host committed
+// (agent.Spec.Committed): the line before it, since only some of the events
+// made from the committed line may have been handled; the consumer drops
+// the repeated ones by Source.
+func CommittedFrom(src *agent.Source) func(keeperID string) int64 {
+	return func(keeperID string) int64 {
+		if src == nil || src.Keeper != keeperID {
+			return 0
+		}
+		return src.Seq - 1
+	}
 }

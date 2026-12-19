@@ -1,5 +1,7 @@
 package agent
 
+import "context"
+
 // Capabilities is what a session's provider (and the transport it runs on)
 // can do. Orchestration decides by these flags, never by a provider's name:
 // a UI offers a model switch only for a session with SetModel, a scheduler
@@ -34,4 +36,19 @@ type Capabilities struct {
 	Release bool `json:"release"`
 	// Cost: TurnResult.CostUSD and SpentUSD are filled in.
 	Cost bool `json:"cost"`
+	// Keep: the agent runs behind a keeper and outlives its host. The
+	// session implements Keeper; a host detaches it at Shutdown instead of
+	// stopping it, and takes it over when it starts again. Its events carry
+	// a Source.
+	Keep bool `json:"keep"`
+}
+
+// Keeper is implemented by sessions whose agent outlives the host
+// (Capabilities.Keep).
+type Keeper interface {
+	// TakeOver attaches to the agent an earlier host left running, if
+	// any, and reports whether one runs now. It never starts one.
+	TakeOver(ctx context.Context) (bool, error)
+	// Detach lets go of the agent and leaves it running.
+	Detach(ctx context.Context) error
 }

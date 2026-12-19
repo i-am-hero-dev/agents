@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/budget"
 	"github.com/i-am-hero-dev/agents/workspace"
 )
@@ -37,6 +38,11 @@ type Spec struct {
 	// session and use it as WorkDir (see Worktree). Remove deletes it again
 	// only if it holds no uncommitted changes and no commits of its own.
 	Worktree *Worktree `json:"worktree,omitempty"`
+	// Committed is the last event (by Source) a consumer handled for good
+	// (Host.Commit), for a session whose agent outlives the host
+	// (Capabilities.Keep): taken over after a host restart, it emits only
+	// what follows (the Opener passes it on, e.g. claudehost.CommittedFrom).
+	Committed *agent.Source `json:"committed,omitempty"`
 }
 
 // Opener opens a session from its Spec without starting the agent (the
@@ -199,11 +205,24 @@ func New(cfg Config) (*Host, error) {
 				continue
 			}
 			s.Log().ResumeAt(rec.NextSeq)
+			kept := rec.Kept && s.Capabilities().Keep
+			if kept {
+				// The agent ran on behind its keeper: its approvals still
+				// wait, and come again when it is taken over.
+				rec.Pending = nil
+			}
 			for _, a := range rec.Pending {
 				a.Outcome, a.Message = "cancelled", RestartReason
 				s.Log().Append(Event{Kind: EventApprovalDone, Approval: &a})
 			}
 			e := newEntry(rec.Spec, s, rec.Created, rec.LastActive, rec.SpentUSD)
+			if kept {
+				if k, ok := s.(agent.Keeper); ok {
+					if _, err := k.TakeOver(context.Background()); err != nil {
+						h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: %w", rec.Spec.ID, err))
+					}
+				}
+			}
 			if len(rec.Pending) > 0 {
 				if err := h.save(e); err != nil {
 					h.loadErrs = append(h.loadErrs, fmt.Errorf("host: save %s: %w", rec.Spec.ID, err))
@@ -286,8 +305,41 @@ func (h *Host) saveWith(e *entry, pending []Approval) error {
 	return h.cfg.Registry.Save(Record{
 		Spec: spec, State: e.s.State(), Created: e.created,
 		LastActive: e.lastActive(), NextSeq: e.s.Log().Last() + 1,
-		Pending: pending, SpentUSD: spent,
+		Pending: pending, SpentUSD: spent, Kept: e.s.Capabilities().Keep,
 	})
+}
+
+// Commit records that a consumer handled the session's events up to seq
+// (an EventLog seq) for good. For a session whose agent outlives the host
+// (Capabilities.Keep) it saves that event's Source in the Spec, so after a
+// host restart the agent, taken over, emits only the events after it; a
+// consumer drops repeats by Source. Events without a Source change nothing.
+func (h *Host) Commit(id string, seq int64) error {
+	e, err := h.entry(id)
+	if err != nil {
+		return err
+	}
+	evs, err := e.s.Log().Since(seq - 1)
+	if err != nil {
+		return err
+	}
+	if len(evs) == 0 || evs[0].Seq != seq {
+		return fmt.Errorf("host: %s: no event %d", id, seq)
+	}
+	src := evs[0].Source
+	if src == nil {
+		return nil
+	}
+	e.mu.Lock()
+	cur := e.spec.Committed
+	if cur != nil && cur.Keeper == src.Keeper && (cur.Seq > src.Seq || cur.Seq == src.Seq && cur.Part >= src.Part) {
+		e.mu.Unlock()
+		return nil // already past it
+	}
+	c := *src
+	e.spec.Committed = &c
+	e.mu.Unlock()
+	return h.save(e)
 }
 
 // watch follows e's events for the session's life: it saves the record
@@ -949,7 +1001,12 @@ func (h *Host) Shutdown(ctx context.Context) error {
 			e.opMu.Lock()
 			defer e.opMu.Unlock()
 			pending := e.s.Pending() // Stop withdraws them; keep the list
-			stopErr := e.s.Stop(ctx)
+			var stopErr error
+			if k, ok := e.s.(agent.Keeper); ok && e.s.Capabilities().Keep {
+				stopErr = k.Detach(ctx) // the agent runs on; the next host takes it over
+			} else {
+				stopErr = e.s.Stop(ctx)
+			}
 			if stopErr != nil {
 				errs[i] = fmt.Errorf("%s: %w", e.spec.ID, stopErr)
 			}

@@ -279,6 +279,9 @@ type Client struct {
 	caughtUpOnce sync.Once
 	catchErr     error       // set before caughtUp closes when the journal could not be read
 	unresolved   error       // kept: writes whose outcome the journal never recorded
+	keeperID     string      // kept: KeeperID of the keeper, on every event with a Seq
+	priorCost    float64     // kept, under qmu: total_cost_usd of the last committed result
+	priorSent    bool        // under qmu: priorCost went out on an event
 	lineOut      func(Event) // lineLoop's ordered output (kept processes); read loop only
 	kept         bool        // the process is a LineSource: lineLoop publishes the replayable events
 
@@ -390,6 +393,9 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	if ls, ok := proc.(transport.LineSource); ok {
 		c.kept = true
+		if d, ok := proc.(interface{ Dir() string }); ok {
+			c.keeperID = KeeperID(d.Dir())
+		}
 		go c.lineLoop(ls) // a keeper: lines carry their journal seq
 	} else {
 		go c.readLoop(stdout)
@@ -672,6 +678,15 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 			c.settle(st, p.RequestID, PermissionEvent{Outcome: "cancelled"}, l.Seq, emit)
 			c.handleLine(l.Text, l.Seq, false, false)
 		default:
+			if !emit && p.Type == "result" {
+				// A committed turn's cost: total_cost_usd runs over the
+				// process, so the next emitted turn's cost is measured from it.
+				if se := claudecli.ParseStreamLine(l.Text); se != nil {
+					c.qmu.Lock()
+					c.priorCost = se.Cost()
+					c.qmu.Unlock()
+				}
+			}
 			c.handleLine(l.Text, l.Seq, emit, false)
 		}
 	}
@@ -938,10 +953,16 @@ func (c *Client) enqueue(ev Event) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
 	}
+	if ev.Seq > 0 {
+		ev.Keeper = c.keeperID
+	}
 	c.qmu.Lock()
 	if c.qeof { // nothing follows EventExited
 		c.qmu.Unlock()
 		return
+	}
+	if c.kept && !c.priorSent && ev.Kind != EventStarted {
+		ev.PriorCost, c.priorSent = c.priorCost, true
 	}
 	c.q = append(c.q, ev)
 	c.qcond.Signal()
@@ -1308,4 +1329,16 @@ func contentText(raw json.RawMessage) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// KeeperID names the keeper serving dir: its pid and start time. Journal
+// seqs are the keeper's own, so (KeeperID, Seq) names a line for good; a
+// new keeper in the same directory starts its seqs over under a new id.
+// Empty when dir holds no keeper.json.
+func KeeperID(dir string) string {
+	in, err := keeper.ReadInfo(dir)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d", in.KeeperPID, in.Started.UnixNano())
 }
