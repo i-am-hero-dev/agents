@@ -77,6 +77,11 @@ func (k Keeper) Start(ctx context.Context, args []string, opt CommandOpts, stdio
 	if _, ok := inner.(Starter); ok {
 		return nil, fmt.Errorf("transport: Keeper cannot wrap %T", inner)
 	}
+	// A directory in use belongs to another keeper: never attach to it (that
+	// would take its agent from its controller).
+	if ents, err := os.ReadDir(k.Dir); err == nil && len(ents) > 0 {
+		return nil, fmt.Errorf("transport: keeper directory %s is in use", k.Dir)
+	}
 	agent := inner.Command(context.Background(), args, opt) // the agent outlives ctx
 	argv := append([]string(nil), k.KeeperArgv[1:]...)
 	argv = append(argv, "-dir", k.Dir)
@@ -121,7 +126,13 @@ func (k Keeper) Start(ctx context.Context, args []string, opt CommandOpts, stdio
 	rctx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
 	ready := make(chan error, 1)
-	go func() { _, err := keeper.WaitReady(rctx, k.Dir); ready <- err }()
+	go func() {
+		in, err := keeper.WaitReady(rctx, k.Dir)
+		if err == nil && in.KeeperPID != cmd.Process.Pid {
+			err = fmt.Errorf("transport: %s is served by keeper pid %d, not the one started (%d)", k.Dir, in.KeeperPID, cmd.Process.Pid)
+		}
+		ready <- err
+	}()
 	select {
 	case err := <-ready:
 		if err != nil {

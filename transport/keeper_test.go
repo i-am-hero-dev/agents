@@ -228,3 +228,21 @@ func TestKeeperStartRefusals(t *testing.T) {
 		t.Fatal("no command")
 	}
 }
+
+// A second Start on a directory in use fails and leaves the running keeper,
+// its agent and its controller alone.
+func TestKeeperStartRefusesDirInUse(t *testing.T) {
+	k := kept(t, echoScript)
+	p := startKept(t, k)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{}); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("second start: %v", err)
+	}
+	if _, err := p.Stdin().Write([]byte("still mine\n")); err != nil {
+		t.Fatalf("the first controller was fenced: %v", err)
+	}
+	if l, err := p.NextLine(ctx); err != nil || string(l.Text) != "still mine" {
+		t.Fatalf("%+v %v", l, err)
+	}
+}

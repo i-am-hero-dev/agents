@@ -117,6 +117,9 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	steer := c.busy.Load()
 	c.sent++
 	seq := c.sent
+	if c.kept {
+		c.keptSteer = append(c.keptSteer, steer)
+	}
 	c.interrupted = false
 	c.busy.Store(true)
 	c.turnMu.Unlock()
@@ -129,8 +132,8 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	}); err != nil {
 		if errors.Is(err, keeper.ErrUncertain) {
 			// The keeper may have taken it: count it as sent (the CLI's echo
-			// will say), and tell the caller not to send it again.
-			c.enqueue(Event{Kind: EventSent, Text: summary, Steer: steer})
+			// will say; EventSent comes from the journal if it landed), and
+			// tell the caller not to send it again.
 			c.turnMu.Lock()
 			c.announced = seq
 			c.turnCond.Broadcast()
@@ -139,6 +142,9 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 		}
 		c.turnMu.Lock()
 		c.sent--
+		if c.kept {
+			c.keptSteer = c.keptSteer[:len(c.keptSteer)-1]
+		}
 		if c.echoing {
 			c.busy.Store(c.open || c.taken < c.sent)
 		} else {
@@ -148,7 +154,9 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 		c.turnMu.Unlock()
 		return err
 	}
-	c.enqueue(Event{Kind: EventSent, Text: summary, Steer: steer})
+	if !c.kept { // a kept process's EventSent comes from its journal line
+		c.enqueue(Event{Kind: EventSent, Text: summary, Steer: steer})
+	}
 	c.turnMu.Lock()
 	c.announced = seq
 	c.turnCond.Broadcast()

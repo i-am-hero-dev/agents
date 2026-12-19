@@ -189,18 +189,28 @@ func TestKeeper_HostRestartMidTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Every journal line after the commit point that is an event (agent
+	// output other than control traffic, and user messages written to the
+	// agent) became exactly one event at the new host, in journal order; no
+	// event of the new host lacks a seq except its own exit.
 	var want []int64
 	for _, r := range recs {
-		if r.Kind != keeper.KindOut || r.Seq <= committed || strings.Contains(r.Line, `"type":"control_`) {
+		if r.Seq <= committed || strings.Contains(r.Line, `"type":"control_`) {
 			continue
 		}
-		want = append(want, r.Seq)
+		if r.Kind == keeper.KindOut || (r.Kind == keeper.KindIn && strings.Contains(r.Line, `"type":"user"`)) {
+			want = append(want, r.Seq)
+		}
 	}
 	var got []int64
 	for _, e := range log2.all() {
-		if e.Kind == EventStream || e.Kind == EventAccepted {
-			got = append(got, e.Seq)
+		if e.Kind == EventExited {
+			continue
 		}
+		if e.Seq == 0 {
+			t.Fatalf("an event without a seq: %+v", e.Kind)
+		}
+		got = append(got, e.Seq)
 	}
 	if len(got) != len(want) {
 		t.Fatalf("new host got %d agent events, the journal has %d after %d:\ngot  %v\nwant %v", len(got), len(want), committed, got, want)
@@ -294,6 +304,21 @@ func TestKeeper_ApprovalWhileDetached(t *testing.T) {
 	}
 	if r := keptResults(log2.all())[0]; !strings.Contains(r.Stream.Result, "FINISHED") {
 		t.Fatalf("result %q", r.Stream.Result)
+	}
+	// The request and its answer are events of the journal: once each, with
+	// their seq, the answer after the request.
+	var opened, settled []Event
+	for _, e := range log2.all() {
+		switch e.Kind {
+		case EventPermission:
+			opened = append(opened, e)
+		case EventPermissionDone:
+			settled = append(settled, e)
+		}
+	}
+	if len(opened) != 1 || len(settled) != 1 || opened[0].Seq == 0 || settled[0].Seq <= opened[0].Seq ||
+		settled[0].Permission.Outcome != "allow" || opened[0].Permission.RequestID != pend[0].RequestID {
+		t.Fatalf("permission events: opened %+v settled %+v", opened, settled)
 	}
 	if b, err := os.ReadFile(filepath.Join(wd, "out.txt")); err != nil || !strings.Contains(string(b), "probe-ran") {
 		t.Fatalf("the tool did not run: %q %v", b, err)

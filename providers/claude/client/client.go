@@ -29,12 +29,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -277,7 +277,9 @@ type Client struct {
 	// is read (lineLoop); New waits for it.
 	caughtUp     chan struct{}
 	caughtUpOnce sync.Once
-	replayBuf    *[]Event // only the read loop touches it
+	catchErr     error  // set before caughtUp closes when the journal could not be read
+	keptSteer    []bool // under turnMu: Steer of each Send not yet seen in the journal
+	kept         bool   // the process is a LineSource: lineLoop publishes the replayable events
 
 	// The read loop never blocks on a consumer: it appends to q and pump
 	// hands each event to OnEvent and to a waiting Query. An abandoned Query
@@ -386,6 +388,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		_ = c.buildHooksConfig()
 	}
 	if ls, ok := proc.(transport.LineSource); ok {
+		c.kept = true
 		go c.lineLoop(ls) // a keeper: lines carry their journal seq
 	} else {
 		go c.readLoop(stdout)
@@ -395,6 +398,10 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		// state not rebuilt yet.
 		select {
 		case <-c.caughtUp:
+			if c.catchErr != nil {
+				_ = c.Detach()
+				return nil, fmt.Errorf("client: reading the kept process's journal: %w", c.catchErr)
+			}
 		case <-ctx.Done():
 			_ = c.Detach()
 			return nil, fmt.Errorf("client: reading the kept process's journal: %w", ctx.Err())
@@ -559,16 +566,27 @@ func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
 		e := c.account(ev)
 		e.Seq = seq
 		if emit {
-			c.emitLine(e)
+			c.enqueue(e)
 		}
 	}
 }
 
 // lineLoop reads a kept process (a LineSource): the journal from its
-// start, then live lines. Until it has read the journal as it was at attach
-// (snapshot LastSeq) the state is rebuilt and nothing is dispatched; then the
-// control requests still pending, and not answered by a write of an earlier
-// host already in the journal, go to the callbacks, and caughtUp closes.
+// start, then live lines.
+//
+// Every event that a later host must be able to replay comes from a journal
+// line, with its seq, in journal order, the same way live and replayed:
+// EventSent from a user message written to the agent, EventPermission from
+// the CLI's can_use_tool request, EventPermissionDone from the answer
+// written to the agent (or the CLI's withdrawal). Events up to
+// Config.Committed are not emitted. Callbacks only act; they publish
+// nothing.
+//
+// The journal as it was at attach (snapshot LastSeq) rebuilds the state;
+// nothing is dispatched until it has been read. Then the requests the
+// keeper still lists as pending, and that no earlier host answered in the
+// journal, go to the callbacks once, and caughtUp closes. If the connection
+// is lost before that, nothing is dispatched and New fails.
 func (c *Client) lineLoop(ls transport.LineSource) {
 	var snap keeper.Snapshot
 	if s, ok := ls.(interface{ Snapshot() keeper.Snapshot }); ok {
@@ -578,107 +596,123 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 	for _, p := range snap.Pending {
 		pending[p.RequestID] = true
 	}
-	answered := map[string]bool{}
+	st := &keptState{perms: map[string]PermissionEvent{}, settled: map[string]bool{}}
 	type held struct {
+		id   string
 		line []byte
-		seq  int64
 	}
 	var hold []held
-	// Events of the replay wait in replayBuf, so the permission events of
-	// held requests (known only at the end) go out in seq order with them.
-	c.replayBuf = &[]Event{}
-	catchUp := func() {
-		var start [][]byte
-		for _, h := range hold {
-			var req incomingControlRequest
-			_ = json.Unmarshal(h.line, &req)
-			if answered[req.RequestID] {
-				continue // an earlier host's answer is on its way to the CLI
+	caught := false
+	catchUp := func(dispatch bool) {
+		caught = true
+		if dispatch {
+			for _, h := range hold {
+				if !st.settled[h.id] {
+					c.startControlAt(h.line, 0, false)
+				}
 			}
-			if pe, ok := permissionEventOf(req); ok && h.seq > c.cfg.Committed {
-				*c.replayBuf = append(*c.replayBuf, Event{Kind: EventPermission, Permission: &pe, Seq: h.seq})
-			}
-			start = append(start, h.line)
-		}
-		buf := *c.replayBuf
-		c.replayBuf = nil
-		sort.SliceStable(buf, func(i, j int) bool { return buf[i].Seq < buf[j].Seq })
-		for _, e := range buf {
-			c.enqueue(e)
-		}
-		for _, l := range start {
-			c.startControlAt(l, 0, false) // its EventPermission went out above
 		}
 		hold = nil
 		c.caughtUpOnce.Do(func() { close(c.caughtUp) })
 	}
 	if snap.LastSeq == 0 {
-		catchUp()
+		catchUp(true)
 	}
 	for {
 		// Read to the end (the exit record or a lost connection), not to
 		// Close: Wait needs the exit.
 		l, err := ls.NextLine(context.Background())
 		if err != nil {
+			if !caught {
+				if errors.Is(err, io.EOF) {
+					catchUp(false) // the agent exited: a complete, final state
+				} else {
+					c.catchErr = err // a partial journal: dispatch nothing
+					c.caughtUpOnce.Do(func() { close(c.caughtUp) })
+				}
+			}
 			break
 		}
 		replayed := l.Seq <= snap.LastSeq
-		if !replayed && c.replayBuf != nil {
-			catchUp() // the record at LastSeq was not a line (never seen)
+		if !replayed && !caught {
+			catchUp(true) // the record at LastSeq was not a line
 		}
+		emit := l.Seq > c.cfg.Committed
 		switch {
 		case l.Partial, l.Meta:
-		case l.In && replayed:
-			c.replayIn(l.Text, l.Seq, answered)
-		case l.In: // this client's own write, already counted by Send
-		case replayed:
+		case l.In:
+			c.inLine(l.Text, l.Seq, replayed, emit, st)
+		default:
 			var p struct {
 				Type      string `json:"type"`
 				RequestID string `json:"request_id"`
 			}
 			_ = json.Unmarshal(l.Text, &p)
-			if p.Type == "control_request" {
-				if pending[p.RequestID] {
-					hold = append(hold, held{l.Text, l.Seq})
+			switch p.Type {
+			case "control_request":
+				var req incomingControlRequest
+				_ = json.Unmarshal(l.Text, &req)
+				if pe, ok := permissionEventOf(req); ok {
+					st.perms[req.RequestID] = pe
+					if emit {
+						c.enqueue(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq})
+					}
 				}
-				break
+				switch {
+				case !replayed:
+					c.startControlAt(l.Text, l.Seq, false)
+				case pending[req.RequestID]:
+					hold = append(hold, held{req.RequestID, l.Text})
+				}
+			case "control_cancel_request":
+				c.settle(st, p.RequestID, PermissionEvent{Outcome: "cancelled"}, l.Seq, emit)
+				c.handleLine(l.Text, l.Seq, false, false)
+			default:
+				c.handleLine(l.Text, l.Seq, emit, false)
 			}
-			c.handleLine(l.Text, l.Seq, l.Seq > c.cfg.Committed, false)
-		default:
-			c.handleLine(l.Text, l.Seq, true, true)
 		}
-		if replayed && l.Seq == snap.LastSeq {
-			catchUp()
+		if replayed && l.Seq == snap.LastSeq && !caught {
+			catchUp(true)
 		}
-	}
-	if c.replayBuf != nil {
-		catchUp() // the journal ended before LastSeq (the connection was lost)
 	}
 	c.ended()
 }
 
-// emitLine queues an event of a line read by the read loop; during a
-// replay it waits in replayBuf (lineLoop only).
-func (c *Client) emitLine(e Event) {
-	if c.replayBuf != nil {
-		*c.replayBuf = append(*c.replayBuf, e)
-		return
-	}
-	c.enqueue(e)
+// keptState is what lineLoop knows of a kept process's permission requests.
+type keptState struct {
+	perms   map[string]PermissionEvent // can_use_tool requests by id
+	settled map[string]bool            // answered or withdrawn
 }
 
-// replayIn takes a write of an earlier host into the state: a user message
-// is counted as sent (the turn accounting then matches the CLI's echoes) and
-// re-announced as EventSent if it is after Committed; an interrupt is noted;
-// a control_response marks its request answered.
-func (c *Client) replayIn(line []byte, seq int64, answered map[string]bool) {
+// settle emits EventPermissionDone once per request.
+func (c *Client) settle(st *keptState, id string, outcome PermissionEvent, seq int64, emit bool) {
+	pe, ok := st.perms[id]
+	if st.settled[id] {
+		return
+	}
+	st.settled[id] = true
+	if !ok || !emit {
+		return
+	}
+	pe.Outcome, pe.Message = outcome.Outcome, outcome.Message
+	c.enqueue(Event{Kind: EventPermissionDone, Permission: &pe, Seq: seq})
+}
+
+// inLine handles a line written to a kept agent, by this host (live) or an
+// earlier one (replayed): a user message is EventSent, and counted as sent
+// when an earlier host sent it; a control_response settles its request; an
+// earlier host's interrupt is noted.
+func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, st *keptState) {
 	var p struct {
 		Type    string `json:"type"`
 		Request struct {
 			Subtype string `json:"subtype"`
 		} `json:"request"`
 		Response struct {
-			RequestID string `json:"request_id"`
+			Subtype   string         `json:"subtype"`
+			RequestID string         `json:"request_id"`
+			Error     string         `json:"error"`
+			Response  map[string]any `json:"response"`
 		} `json:"response"`
 		Message struct {
 			Content json.RawMessage `json:"content"`
@@ -689,9 +723,14 @@ func (c *Client) replayIn(line []byte, seq int64, answered map[string]bool) {
 	}
 	switch p.Type {
 	case "control_response":
-		answered[p.Response.RequestID] = true
+		out := PermissionEvent{Outcome: "error", Message: p.Response.Error}
+		if p.Response.Subtype == "success" {
+			out.Outcome, _ = p.Response.Response["behavior"].(string)
+			out.Message, _ = p.Response.Response["message"].(string)
+		}
+		c.settle(st, p.Response.RequestID, out, seq, emit)
 	case "control_request":
-		if p.Request.Subtype == "interrupt" {
+		if replayed && p.Request.Subtype == "interrupt" {
 			c.turnMu.Lock()
 			c.interrupted, c.ownTurnDue = true, false
 			c.turnMu.Unlock()
@@ -699,14 +738,17 @@ func (c *Client) replayIn(line []byte, seq int64, answered map[string]bool) {
 	case "user":
 		c.turnMu.Lock()
 		steer := c.busy.Load()
-		c.sent++
-		c.announced = c.sent
-		c.interrupted = false
-		c.busy.Store(true)
+		if replayed {
+			c.sent++
+			c.announced = c.sent
+			c.interrupted = false
+			c.busy.Store(true)
+		} else if len(c.keptSteer) > 0 {
+			steer, c.keptSteer = c.keptSteer[0], c.keptSteer[1:] // as it was at Send
+		}
 		c.turnMu.Unlock()
-		if seq > c.cfg.Committed {
-			s := contentText(p.Message.Content)
-			c.emitLine(Event{Kind: EventSent, Text: s, Steer: steer, Seq: seq})
+		if emit {
+			c.enqueue(Event{Kind: EventSent, Text: contentText(p.Message.Content), Steer: steer, Seq: seq})
 		}
 	}
 }

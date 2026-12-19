@@ -245,7 +245,7 @@ func (c *Client) handleControl(line []byte, seq int64, show bool) {
 
 	pe, isPerm := permissionEventOf(req)
 	if isPerm {
-		if show {
+		if show && !c.kept {
 			c.emitPermission(EventPermission, pe, seq)
 		}
 	}
@@ -265,7 +265,9 @@ func (c *Client) handleControl(line []byte, seq int64, show bool) {
 				delete(data, timedOutKey)
 			}
 		}
-		c.emitPermission(EventPermissionDone, pe, 0)
+		if !c.kept { // a kept process's answer is published from the journal
+			c.emitPermission(EventPermissionDone, pe, 0)
+		}
 	}
 	if errors.Is(err, errWithdrawn) {
 		return // nobody waits for an answer any more

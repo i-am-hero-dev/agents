@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -18,6 +19,8 @@ import (
 // fakeKept is a kept process from a script: the journal lines at attach,
 // then live lines pushed by the test.
 type fakeKept struct {
+	seq   int64 // last journal seq; a write is journaled (echoed as an In line) like the keeper does
+	fail  error // NextLine's error once the journal lines are read
 	snap  keeper.Snapshot
 	lines chan transport.Line
 	mu    sync.Mutex
@@ -30,11 +33,20 @@ func newFakeKept(snap keeper.Snapshot, journal []transport.Line) *fakeKept {
 	f := &fakeKept{snap: snap, lines: make(chan transport.Line, 100), done: make(chan struct{})}
 	for _, l := range journal {
 		f.lines <- l
+		f.seq = l.Seq
 	}
 	return f
 }
 
 func (f *fakeKept) NextLine(ctx context.Context) (transport.Line, error) {
+	select {
+	case l := <-f.lines:
+		return l, nil
+	default:
+	}
+	if f.fail != nil {
+		return transport.Line{}, f.fail
+	}
 	select {
 	case l := <-f.lines:
 		return l, nil
@@ -63,7 +75,10 @@ type fakeIn struct{ f *fakeKept }
 
 func (w fakeIn) Write(b []byte) (int, error) {
 	w.f.mu.Lock()
-	w.f.in = append(w.f.in, strings.TrimSpace(string(b)))
+	line := strings.TrimSpace(string(b))
+	w.f.in = append(w.f.in, line)
+	w.f.seq++
+	w.f.lines <- in(w.f.seq, line)
 	w.f.mu.Unlock()
 	return len(b), nil
 }
@@ -138,7 +153,7 @@ func TestReattachReplayBoundary(t *testing.T) {
 		t.Fatalf("written %q", w)
 	}
 	// Live: the result ends the turn.
-	f.lines <- out(8, `{"type":"result","subtype":"success","result":"done"}`)
+	f.push(`{"type":"result","subtype":"success","result":"done"}`)
 	for c.Busy() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -158,8 +173,10 @@ func TestReattachReplayBoundary(t *testing.T) {
 			seqs = append(seqs, e.Seq)
 		}
 	}
-	// 6: EventPermission for B; 7: the status line; 8: the result.
-	want := []int64{6, 7, 8}
+	// 4: A asked, 5: A answered by the earlier host, 6: B asked, 7: the
+	// status line, 8: B answered by this host (its write, journaled), 9: the
+	// result.
+	want := []int64{4, 5, 6, 7, 8, 9}
 	if len(seqs) != len(want) {
 		t.Fatalf("event seqs %v, want %v", seqs, want)
 	}
@@ -226,3 +243,108 @@ type afterKept struct{ *fakeKept }
 func (afterKept) After() int64 { return 5 }
 
 type plainProc struct{ transport.Process }
+
+func (f *fakeKept) push(line string) {
+	f.mu.Lock()
+	f.seq++
+	f.lines <- out(f.seq, line)
+	f.mu.Unlock()
+}
+
+// A live send is announced from its journal line, with that seq, like a
+// replayed one; nothing is announced twice.
+func TestKeptSendHasSeq(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true}, nil)
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	if err := c.Send(ctx, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(evs)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evs) != 1 || evs[0].Kind != EventSent || evs[0].Seq != 1 || evs[0].Text != "hello" {
+		t.Fatalf("events %+v", evs)
+	}
+}
+
+// A connection lost before the journal at attach was read fails New and
+// dispatches nothing from the partial journal.
+func TestReattachPartialJournalFails(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 5, Pending: []keeper.Pending{{RequestID: "B", Seq: 2}}},
+		[]transport.Line{out(2, askB)})
+	f.fail = errors.New("connection lost")
+	var n atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := New(ctx, Config{Process: f, CanUseTool: func(context.Context, string, json.RawMessage, PermissionContext) (PermissionResult, error) {
+		n.Add(1)
+		return Allow(), nil
+	}})
+	if err == nil || !strings.Contains(err.Error(), "connection lost") {
+		t.Fatalf("New: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n.Load() != 0 {
+		t.Fatal("a request from a partial journal was dispatched")
+	}
+}
+
+// The agent exited before the boundary: a final state, New succeeds and
+// dispatches nothing.
+func TestReattachExitedAgent(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{LastSeq: 5, Pending: []keeper.Pending{{RequestID: "B", Seq: 2}}},
+		[]transport.Line{out(2, askB)})
+	f.Stop(0, nil) // the exit: NextLine ends with io.EOF
+	var n atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, CanUseTool: func(context.Context, string, json.RawMessage, PermissionContext) (PermissionResult, error) {
+		n.Add(1)
+		return Allow(), nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-c.Done()
+	if n.Load() != 0 {
+		t.Fatal("a request of an exited agent was dispatched")
+	}
+}
+
+// Control requests of a later host never reuse the ids of an earlier one,
+// so a late answer to the earlier host cannot settle the later one's call.
+func TestReattachControlIDsDoNotCollide(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, ControlTimeout: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	// A late answer for the earlier host's req-1 arrives.
+	f.push(`{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{}}}`)
+	_ = c.SetModel(ctx, "opus") // nobody answers: times out
+	w := f.written()
+	if len(w) != 1 || strings.Contains(w[0], `"req-1"`) || !strings.Contains(w[0], `"req-8589934593"`) {
+		t.Fatalf("written %q", w)
+	}
+}
