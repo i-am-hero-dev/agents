@@ -680,9 +680,14 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 	// and events follow journal order exactly.
 	var queue []transport.Line
 	outcome := map[int64]bool{} // write seq -> reached the agent
+	var lastRead int64
+	ending := false
 	drain := func() {
 		for len(queue) > 0 {
 			h := queue[0]
+			if !caught && !ending && h.Seq > snap.LastSeq {
+				catchUp(true) // everything through LastSeq is applied
+			}
 			if h.In {
 				ok, known := outcome[h.Seq]
 				if !known {
@@ -702,6 +707,11 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 			}
 			queue = queue[1:]
 		}
+		// Caught up once every line through LastSeq is applied, which may
+		// take reading a later done record for a write before it.
+		if !caught && !ending && lastRead >= snap.LastSeq && (len(queue) == 0 || queue[0].Seq > snap.LastSeq) {
+			catchUp(true)
+		}
 		tryDispatch()
 	}
 	for {
@@ -709,14 +719,7 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 		// Close: Wait needs the exit.
 		l, err := ls.NextLine(context.Background())
 		if err != nil {
-			if !caught {
-				if errors.Is(err, io.EOF) {
-					catchUp(false) // the agent exited: a complete, final state
-				} else {
-					c.catchErr = err // a partial journal: dispatch nothing
-					c.caughtUpOnce.Do(func() { close(c.caughtUp) })
-				}
-			}
+			ending = true
 			// What the agent wrote happened; writes with no recorded
 			// outcome are not applied, and the exit says so.
 			n := 0
@@ -731,15 +734,21 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 				drain()
 			}
 			queue = nil
+			if !caught {
+				if errors.Is(err, io.EOF) {
+					catchUp(false) // the agent exited: a complete, final state
+				} else {
+					c.catchErr = err // a partial journal: dispatch nothing
+					c.caughtUpOnce.Do(func() { close(c.caughtUp) })
+				}
+			}
 			if n > 0 {
 				c.unresolved = fmt.Errorf("%w: %d write(s) to the agent with no recorded outcome", ErrMaybeSent, n)
 			}
 			break
 		}
 		replayed := l.Seq <= snap.LastSeq
-		if !replayed && !caught {
-			catchUp(true) // the record at LastSeq was not a line
-		}
+		lastRead = l.Seq
 		switch {
 		case l.Done:
 			outcome[l.Ref] = !l.Failed
@@ -750,9 +759,6 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 			queue = append(queue, l)
 		}
 		drain()
-		if replayed && l.Seq == snap.LastSeq && !caught {
-			catchUp(true)
-		}
 	}
 	c.ended()
 }

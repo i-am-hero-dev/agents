@@ -95,6 +95,7 @@ type keeper struct {
 	ln  *net.UnixListener
 
 	mu       sync.Mutex
+	broken   error // a command's outcome could not be journaled: no attach may rely on the journal
 	j        *journal
 	epoch    int64
 	ctl      *ctlConn
@@ -398,6 +399,10 @@ func (k *keeper) settleLocked(o *outcome, code, msg string) {
 		rec, err := k.j.append(Record{Kind: KindDone, Time: time.Now().UTC(), ID: o.id, Ref: o.seq, Code: code, Msg: msg})
 		if err != nil {
 			code, msg = CodeUnrecorded, err.Error()
+			// The journal now has a write with no outcome, forever: a
+			// controller replaying it could not tell it from one in flight.
+			// The keeper refuses every later attach.
+			k.broken = fmt.Errorf("%w: the outcome of command %q (seq %d) was not journaled: %v", ErrBroken, o.id, o.seq, err)
 			if k.ctl != nil {
 				k.ctl.close()
 				k.ctl = nil
@@ -539,8 +544,11 @@ func (k *keeper) handle(c *net.UnixConn) {
 	ctl, replay, err := k.attach(c, req.After)
 	if err != nil {
 		var ce *CursorError
-		if errors.As(err, &ce) {
+		switch {
+		case errors.As(err, &ce):
 			_ = json.NewEncoder(c).Encode(message{T: "err", Code: CodeCursor, Seq: ce.Last, Msg: err.Error()})
+		case errors.Is(err, ErrBroken):
+			_ = json.NewEncoder(c).Encode(message{T: "err", Code: CodeBroken, Msg: err.Error()})
 		}
 		c.Close()
 		return
@@ -584,6 +592,9 @@ func (o *outcome) answer(id string, dup bool) message {
 func (k *keeper) attach(c *net.UnixConn, after int64) (*ctlConn, io.Reader, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.broken != nil {
+		return nil, nil, k.broken
+	}
 	if after > k.j.last() {
 		// Checked before the current controller is fenced: a bad cursor
 		// takes nothing away from it.

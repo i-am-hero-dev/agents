@@ -474,4 +474,34 @@ func TestDoneUnrecorded(t *testing.T) {
 	if o.code != CodeUnrecorded {
 		t.Fatalf("code %q", o.code)
 	}
+	// The journal now has a write with no outcome: no later controller may
+	// replay it as if the outcome were still coming.
+	if _, _, err := k.attach(nil, 0); !errors.Is(err, ErrBroken) {
+		t.Fatalf("attach after a lost outcome: %v", err)
+	}
+}
+
+// A keeper that refuses an attach as broken is reported as ErrBroken.
+func TestAttachBroken(t *testing.T) {
+	d := shortTemp(t)
+	ln, err := net.Listen("unix", filepath.Join(d, fileSock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var r request
+		_ = json.NewDecoder(c).Decode(&r)
+		_ = json.NewEncoder(c).Encode(message{T: "err", Code: CodeBroken, Msg: "lost outcome"})
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := Attach(ctx, d, 0); !errors.Is(err, ErrBroken) {
+		t.Fatalf("attach: %v", err)
+	}
 }

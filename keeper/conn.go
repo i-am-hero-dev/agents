@@ -87,6 +87,9 @@ func AttachWith(ctx context.Context, dir string, after int64, opt AttachOptions)
 	if hello.T == "err" && hello.Code == CodeCursor {
 		return fail(&CursorError{After: after, Last: hello.Seq})
 	}
+	if hello.T == "err" && hello.Code == CodeBroken {
+		return fail(fmt.Errorf("%w: %s", ErrBroken, hello.Msg))
+	}
 	if hello.T == "err" {
 		return fail(fmt.Errorf("keeper: attach refused: %s", hello.Msg))
 	}

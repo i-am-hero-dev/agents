@@ -54,6 +54,11 @@ func (f *fakeKept) NextLine(ctx context.Context) (transport.Line, error) {
 	case l := <-f.lines:
 		return l, nil
 	case <-f.done:
+		select { // lines queued before the stop come first
+		case l := <-f.lines:
+			return l, nil
+		default:
+		}
 		return transport.Line{}, io.EOF
 	}
 }
@@ -553,5 +558,35 @@ func TestKeptUnresolvedWriteAtEnd(t *testing.T) {
 	}
 	if stream != 1 || exited != 1 {
 		t.Fatalf("events %+v", evs)
+	}
+}
+
+// A write before the attach whose done record comes after LastSeq: New
+// waits for it, so the earlier turn is fully applied (not busy, its result
+// already consumed) before the caller can start a new one.
+func TestReattachWaitsForEarlierOutcome(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 3}, []transport.Line{
+		in(1, `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a"}]}}`),
+		out(2, `{"type":"user","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"a"}]}}`),
+		out(3, `{"type":"result","subtype":"success","result":"old"}`),
+	})
+	var pushed atomic.Bool
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		pushed.Store(true)
+		f.lines <- done(4, 1)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	if !pushed.Load() {
+		t.Fatal("New returned before the earlier write's outcome was read")
+	}
+	if c.Busy() {
+		t.Fatal("the earlier turn is still busy")
 	}
 }

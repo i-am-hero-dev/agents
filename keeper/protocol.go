@@ -123,6 +123,8 @@ const (
 	// CodeUnrecorded: the command was carried out or not, but its done
 	// record could not be journaled; the controller is disconnected.
 	CodeUnrecorded = "unrecorded"
+	// CodeBroken: the attach is refused, the journal lacks an outcome.
+	CodeBroken = "broken"
 )
 
 var (
@@ -143,6 +145,11 @@ var (
 	// ErrCanceled: the command was not sent (its context ended first); it
 	// may be sent again with the same id.
 	ErrCanceled = errors.New("keeper: command not sent")
+	// ErrBroken: the keeper could not journal a command's outcome, so its
+	// journal cannot be replayed safely; it refuses every attach. Terminal
+	// for this keeper: stop the agent and start over (resume the
+	// conversation from its transcript).
+	ErrBroken = errors.New("keeper: journal broken")
 	// ErrRecorded wraps ErrFailed/ErrExited for a command that is in the
 	// journal: its done record, which follows, holds the same outcome.
 	ErrRecorded = errors.New("keeper: command journaled")
