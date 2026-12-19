@@ -141,11 +141,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 	t.Run("rich input", func(t *testing.T) {
 		s := open(t)
 		defer s.Close()
-		if !s.Capabilities().Images {
-			t.Skip("session does not advertise the required capabilities")
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
+		// Refusing a malformed message needs no capability.
 		err := s.SendParts(ctx, []agent.Part{{Text: "a", File: "b"}})
 		var ie *agent.InputError
 		if !errors.Is(err, agent.ErrInvalidInput) || !errors.As(err, &ie) || ie.Part != 0 {
@@ -156,6 +154,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		if s.Log().Last() != 0 {
 			t.Fatal("a refused message left events")
+		}
+		if !s.Capabilities().Images {
+			t.Skip("session does not take images")
 		}
 		ch, err := s.Events(ctx, 0)
 		if err != nil {
