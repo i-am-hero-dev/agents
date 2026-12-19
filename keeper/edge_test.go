@@ -1,0 +1,448 @@
+package keeper
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// raw speaks the protocol by hand, to send what Conn never would.
+func raw(t *testing.T, dir string, first any) (*json.Encoder, *json.Decoder, net.Conn) {
+	t.Helper()
+	c, err := net.Dial("unix", filepath.Join(dir, fileSock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	enc, dec := json.NewEncoder(c), json.NewDecoder(bufio.NewReader(c))
+	if err := enc.Encode(first); err != nil {
+		t.Fatal(err)
+	}
+	return enc, dec, c
+}
+
+func TestProtocolRefusals(t *testing.T) {
+	dir, _ := start(t, nil)
+	for _, first := range []any{
+		request{Op: "write", ID: "x"},
+		request{Op: "attach", V: 99},
+		"not an object",
+	} {
+		_, dec, _ := raw(t, dir, first)
+		var m message
+		if err := dec.Decode(&m); err != nil || m.T != "err" || m.Code != CodeBadRequest {
+			t.Fatalf("%v: %+v %v", first, m, err)
+		}
+	}
+	enc, dec, _ := raw(t, dir, request{Op: "attach", V: Version})
+	var hello message
+	if err := dec.Decode(&hello); err != nil || hello.T != "hello" {
+		t.Fatal(hello, err)
+	}
+	for _, r := range []request{
+		{Op: "nope", ID: "a", Epoch: hello.Epoch},
+		{Op: "signal", ID: "b", Epoch: hello.Epoch, Sig: "hup"},
+		{Op: "write", Epoch: hello.Epoch},
+	} {
+		enc.Encode(r)
+		var m message
+		if err := dec.Decode(&m); err != nil || m.T != "err" || m.Code != CodeBadRequest {
+			t.Fatalf("%+v: %+v %v", r, m, err)
+		}
+	}
+	// A wrong epoch on the current connection is fenced, not executed.
+	enc.Encode(request{Op: "write", ID: "c", Epoch: hello.Epoch + 5, Line: "echo:x"})
+	var m message
+	if err := dec.Decode(&m); err != nil || m.Code != CodeFenced {
+		t.Fatalf("wrong epoch: %+v %v", m, err)
+	}
+}
+
+func TestStdinClosedAndDoubleEOF(t *testing.T) {
+	dir, _ := start(t, func(c *Config) { c.Args = []string{"sleep", "30"}; c.Env = nil })
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := c.EOF(ctx, "e1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.EOF(ctx, "e2"); err != nil {
+		t.Fatalf("second eof: %v", err)
+	}
+	if _, _, err := c.Write(ctx, "w", "x"); !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), "stdin is closed") {
+		t.Fatalf("write after eof: %v", err)
+	}
+	// A resend of the failed id gets the same failure, never an ack.
+	if _, dup, err := c.Write(ctx, "w", "x"); !errors.Is(err, ErrFailed) || !dup {
+		t.Fatalf("resend of a failed write: dup %v err %v", dup, err)
+	}
+	if _, _, err := c.Signal(ctx, "s", SigTerminate); err != nil {
+		t.Fatal(err)
+	}
+	if r := nextOut(t, c); r.Kind != KindExit || r.Exit.Signal != "terminated" {
+		t.Fatalf("exit %+v", r.Exit)
+	}
+}
+
+// A command whose answer never comes is uncertain, not failed.
+func TestUncertainOnContextAndClose(t *testing.T) {
+	dir, _ := start(t, nil)
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := c.Write(ctx, "u", "echo:x"); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("cancelled: %v", err)
+	}
+	c.Close()
+	if _, _, err := c.Write(context.Background(), "v", "echo:x"); err == nil {
+		t.Fatal("write on a closed conn")
+	}
+	if _, err := c.Next(context.Background()); err == nil {
+		t.Fatal("next on a closed conn")
+	}
+	time.Sleep(200 * time.Millisecond) // the uncertain write may still reach the agent and echo
+	c2 := attach(t, dir, 1<<40)        // nothing to replay
+	nctx, ncancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer ncancel()
+	if _, err := c2.Next(nctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("idle next: %v", err)
+	}
+}
+
+// Only the newest command ids are kept for dedup.
+func TestRecentCommandsAreBounded(t *testing.T) {
+	k := &keeper{cmds: map[string]*outcome{}}
+	for i := 0; i < recentCommands+5; i++ {
+		k.remember(fmt.Sprint(i), &outcome{seq: int64(i)})
+	}
+	if len(k.cmds) != recentCommands {
+		t.Fatalf("%d ids kept", len(k.cmds))
+	}
+	if _, ok := k.cmds["0"]; ok {
+		t.Fatal("the oldest id was kept")
+	}
+	var n nopTracker
+	n.Out(1, nil)
+	n.In(nil)
+	if n.Pending() != nil {
+		t.Fatal("nop tracker tracks")
+	}
+	if _, ok := NewTracker(""); !ok {
+		t.Fatal("empty tracker name")
+	}
+}
+
+func TestPostMortemReaders(t *testing.T) {
+	dir := shortTemp(t)
+	os.WriteFile(filepath.Join(dir, fileJournal), []byte(`{"seq":1,"kind":"out","line":"a"}`+"\n"+`{"seq":2,"ki`), 0o600)
+	recs, err := ReadJournal(dir)
+	if err != nil || len(recs) != 1 || recs[0].Line != "a" {
+		t.Fatalf("half line: %+v %v", recs, err)
+	}
+	os.WriteFile(filepath.Join(dir, fileJournal), []byte("garbage\n"), 0o600)
+	if _, err := ReadJournal(dir); err == nil {
+		t.Fatal("garbage journal read")
+	}
+	if _, err := ReadJournal(shortTemp(t)); err == nil {
+		t.Fatal("missing journal read")
+	}
+	if _, err := ReadExit(dir); !os.IsNotExist(err) {
+		t.Fatalf("no exit.json: %v", err)
+	}
+	os.WriteFile(filepath.Join(dir, fileExit), []byte("{"), 0o600)
+	if _, err := ReadExit(dir); err == nil {
+		t.Fatal("broken exit.json read")
+	}
+	os.WriteFile(filepath.Join(dir, fileInfo), []byte("{"), 0o600)
+	if _, err := ReadInfo(dir); err == nil {
+		t.Fatal("broken keeper.json read")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := WaitReady(ctx, dir); err == nil {
+		t.Fatal("broken keeper.json is ready")
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel2()
+	if _, err := WaitReady(ctx2, shortTemp(t)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("never ready: %v", err)
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "missing"), "x", nil); err == nil {
+		t.Fatal("write into a missing dir")
+	}
+}
+
+// A keeper that speaks another version is refused by Attach.
+func TestAttachVersionMismatch(t *testing.T) {
+	dir := shortTemp(t)
+	ln, err := net.Listen("unix", filepath.Join(dir, fileSock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for _, m := range []message{
+			{T: "hello", V: 2, Snapshot: &Snapshot{}},
+			{T: "err", Msg: "no"},
+			{T: "weird"},
+		} {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var r request
+			json.NewDecoder(c).Decode(&r)
+			json.NewEncoder(c).Encode(m)
+			c.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := Attach(ctx, dir, 0); !errors.Is(err, ErrVersion) {
+		t.Fatalf("v2: %v", err)
+	}
+	if _, err := Attach(ctx, dir, 0); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("err: %v", err)
+	}
+	if _, err := Attach(ctx, dir, 0); err == nil || !strings.Contains(err.Error(), "unexpected") {
+		t.Fatalf("weird: %v", err)
+	}
+}
+
+func TestBadAgentCommand(t *testing.T) {
+	err := Run(context.Background(), Config{Dir: filepath.Join(shortTemp(t), "k"), Args: []string{"/nonexistent/agent"}})
+	if err == nil || !strings.Contains(err.Error(), "start agent") {
+		t.Fatalf("missing binary: %v", err)
+	}
+}
+
+// The agent (its process group) may not attach to its own keeper, even as
+// the same user.
+func TestAgentCannotControlItself(t *testing.T) {
+	dir, _ := start(t, nil)
+	c := attach(t, dir, 0)
+	write(t, c, "d", "dial:"+dir)
+	r := nextOut(t, c)
+	if !strings.Contains(r.Line, "control itself") {
+		t.Fatalf("agent dial: %s", r.Line)
+	}
+	if c.Err() != nil {
+		t.Fatalf("the real controller was fenced: %v", c.Err())
+	}
+}
+
+func TestSyncJournalAndNoNewline(t *testing.T) {
+	dir, _ := start(t, func(c *Config) { c.Sync = true })
+	c := attach(t, dir, 0)
+	write(t, c, "e", "echo:synced")
+	if r := nextOut(t, c); !strings.Contains(r.Line, "synced") {
+		t.Fatal(r)
+	}
+	d := shortTemp(t)
+	os.WriteFile(filepath.Join(d, fileJournal), []byte(`{"seq":1,"kind":"out"}`), 0o600)
+	if recs, err := ReadJournal(d); err != nil || len(recs) != 0 {
+		t.Fatalf("no newline at all: %+v %v", recs, err)
+	}
+}
+
+// A command that does not fit the journal is refused, not written.
+func TestCommandOverQuota(t *testing.T) {
+	dir, _ := start(t, func(c *Config) { c.MaxJournal = 300 })
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := c.Write(ctx, "big", "echo:"+strings.Repeat("x", 400)); !errors.Is(err, ErrExited) {
+		t.Fatalf("over quota: %v", err)
+	}
+}
+
+// An agent that stops reading stdin blocks nothing but that write: the
+// same controller can still interrupt, a new one can attach and kill, and
+// the blocked write then fails.
+func TestAgentNotReadingStdin(t *testing.T) {
+	dir, done := start(t, func(c *Config) { c.Args = []string{"sh", "-c", "trap '' INT; exec sleep 30"}; c.Env = nil })
+	c := attach(t, dir, 0)
+	werr := make(chan error, 1)
+	go func() {
+		_, _, err := c.Write(context.Background(), "big", strings.Repeat("y", 512<<10))
+		werr <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := c.Signal(ctx, "s0", SigInterrupt); err != nil {
+		t.Fatalf("signal behind a blocked write: %v", err)
+	}
+	c2 := attach(t, dir, 0)
+	if _, _, err := c2.Signal(ctx, "k", SigKill); err != nil {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("kill from a new controller: %v\n%s", err, buf[:n])
+	}
+	if r := nextOut(t, c2); r.Kind != KindExit {
+		t.Fatalf("no exit: %+v", r)
+	}
+	select {
+	case err := <-werr:
+		if err == nil {
+			t.Fatal("the blocked write was acknowledged")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the blocked write never ended")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	done <- nil
+}
+
+// An answer is not stuck behind a replay the controller has not read yet.
+func TestWriteBeforeDrainingReplay(t *testing.T) {
+	dir, _ := start(t, nil)
+	c := attach(t, dir, 0)
+	write(t, c, "b", "burst:5000")
+	time.Sleep(300 * time.Millisecond)
+	c.Close()
+	c2 := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := c2.Write(ctx, "e", "echo:1"); err != nil {
+		t.Fatalf("write before draining: %v", err)
+	}
+	// Close with unread records returns and ends the reader.
+	c2.Close()
+	if _, _, err := c2.Write(ctx, "f", "echo:2"); err == nil {
+		t.Fatal("write after close")
+	}
+}
+
+func TestNegativeAfterAndFileAsDir(t *testing.T) {
+	dir, _ := start(t, nil)
+	c := attach(t, dir, 0)
+	write(t, c, "e", "echo:a")
+	nextOut(t, c)
+	c2 := attach(t, dir, -7)
+	if r := next(t, c2); r.Seq != 1 {
+		t.Fatalf("after -7 starts at %d", r.Seq)
+	}
+	f := filepath.Join(shortTemp(t), "file")
+	os.WriteFile(f, nil, 0o600)
+	if err := prepareDir(f); err == nil {
+		t.Fatal("a file accepted as the keeper dir")
+	}
+	if err := prepareDir(filepath.Join(f, "sub")); err == nil {
+		t.Fatal("a dir under a file accepted")
+	}
+}
+
+// An agent that ignores SIGTERM is killed after KillAfter when the keeper
+// is stopped.
+func TestStubbornAgentIsKilled(t *testing.T) {
+	dir := filepath.Join(shortTemp(t), "k")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{Dir: dir, Args: []string{"sh", "-c", "trap '' TERM; echo up; while :; do sleep 0.05; done"}, KillAfter: 100 * time.Millisecond, Linger: time.Millisecond})
+	}()
+	rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rcancel()
+	if _, err := WaitReady(rctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	c := attach(t, dir, 0)
+	nextOut(t, c) // "up": the trap is set
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("keeper did not stop")
+	}
+	e, err := ReadExit(dir)
+	if err != nil || e.Signal != "killed" {
+		t.Fatalf("exit %+v %v", e, err)
+	}
+}
+
+// fakeKeeper says hello, reads one command, then does end(c).
+func fakeKeeper(t *testing.T, end func(net.Conn, *json.Encoder)) string {
+	dir := shortTemp(t)
+	ln, err := net.Listen("unix", filepath.Join(dir, fileSock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		dec, enc := json.NewDecoder(c), json.NewEncoder(c)
+		var r request
+		dec.Decode(&r)
+		enc.Encode(message{T: "hello", V: Version, Epoch: 1, Snapshot: &Snapshot{}})
+		dec.Decode(&r)
+		end(c, enc)
+	}()
+	return dir
+}
+
+func TestCommandOutcomeOnLostConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dir := fakeKeeper(t, func(net.Conn, *json.Encoder) {}) // hangs up
+	c, err := Attach(ctx, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Write(ctx, "a", "x"); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("hang-up: %v", err)
+	}
+	if _, err := c.Next(ctx); err == nil || errors.Is(err, ErrFenced) {
+		t.Fatalf("next after hang-up: %v", err)
+	}
+
+	dir = fakeKeeper(t, func(_ net.Conn, enc *json.Encoder) { enc.Encode(message{T: "fenced"}) })
+	c, err = Attach(ctx, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Write(ctx, "a", "x"); !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrFenced) {
+		t.Fatalf("fenced in flight: %v", err)
+	}
+
+	dir = fakeKeeper(t, func(_ net.Conn, enc *json.Encoder) {
+		enc.Encode(message{T: "err", ID: "a", Code: CodeFenced})
+		time.Sleep(200 * time.Millisecond)
+	})
+	c, err = Attach(ctx, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Write(ctx, "a", "x"); !errors.Is(err, ErrFenced) || errors.Is(err, ErrUncertain) {
+		t.Fatalf("fenced answer: %v", err)
+	}
+
+	block := make(chan struct{})
+	dir = fakeKeeper(t, func(net.Conn, *json.Encoder) { <-block })
+	defer close(block)
+	c, err = Attach(ctx, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go c.Write(ctx, "same", "x")
+	time.Sleep(50 * time.Millisecond)
+	if _, _, err := c.Write(ctx, "same", "x"); err == nil || !strings.Contains(err.Error(), "in flight") {
+		t.Fatalf("same id twice: %v", err)
+	}
+}

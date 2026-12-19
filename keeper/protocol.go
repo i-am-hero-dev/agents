@@ -1,0 +1,128 @@
+package keeper
+
+import (
+	"errors"
+	"time"
+)
+
+// Version is the protocol version this package speaks.
+const Version = 1
+
+// Record kinds in the journal.
+const (
+	KindOut     = "out"     // one stdout line of the agent (no newline)
+	KindPartial = "partial" // the agent's last stdout bytes, with no newline
+	KindIn      = "in"      // one line a controller wrote to the agent's stdin
+	KindEOF     = "eof"     // a controller closed the agent's stdin
+	KindSignal  = "signal"  // a controller signalled the agent
+	KindExit    = "exit"    // the agent ended; nothing follows
+)
+
+// Record is one journal entry.
+type Record struct {
+	Seq  int64     `json:"seq"`
+	Time time.Time `json:"t"`
+	Kind string    `json:"kind"`
+	// Line is the data of out, partial and in records.
+	Line string `json:"line,omitempty"`
+	// ID is the controller's command id (in, eof, signal).
+	ID string `json:"id,omitempty"`
+	// Epoch is the controller's attach epoch (in, eof, signal).
+	Epoch int64 `json:"epoch,omitempty"`
+	// Sig is the signal name of a signal record.
+	Sig string `json:"sig,omitempty"`
+	// Exit is set on the exit record.
+	Exit *Exit `json:"exit,omitempty"`
+}
+
+// Exit is how the agent ended (exit.json and the exit record).
+type Exit struct {
+	Code   int       `json:"code"`             // -1 when killed by a signal
+	Signal string    `json:"signal,omitempty"` // the signal that killed it
+	Reason string    `json:"reason,omitempty"` // why the keeper ended it, if it did
+	Time   time.Time `json:"time"`
+}
+
+// Pending is a control request the agent sent that nobody answered yet.
+type Pending struct {
+	RequestID string `json:"request_id"`
+	Seq       int64  `json:"seq"`  // the out record that carried it
+	Line      string `json:"line"` // the raw request line
+}
+
+// Snapshot is the keeper's state at the moment of an attach.
+type Snapshot struct {
+	Running bool      `json:"running"`
+	Exit    *Exit     `json:"exit,omitempty"`
+	LastSeq int64     `json:"last_seq"`
+	Pending []Pending `json:"pending,omitempty"`
+	// Commands maps the recent command ids to the seq of their record.
+	Commands map[string]int64 `json:"commands,omitempty"`
+	AgentPID int              `json:"agent_pid"`
+}
+
+// Info is keeper.json.
+type Info struct {
+	Version   int       `json:"version"`
+	KeeperPID int       `json:"keeper_pid"`
+	AgentPID  int       `json:"agent_pid"`
+	Args      []string  `json:"args"`
+	Started   time.Time `json:"started"`
+}
+
+// request is a controller → keeper line.
+type request struct {
+	Op    string `json:"op"`
+	V     int    `json:"v,omitempty"`
+	After int64  `json:"after,omitempty"`
+	Epoch int64  `json:"epoch,omitempty"`
+	ID    string `json:"id,omitempty"`
+	Line  string `json:"line,omitempty"`
+	Sig   string `json:"sig,omitempty"`
+}
+
+// message is a keeper → controller line.
+type message struct {
+	T        string    `json:"t"`
+	V        int       `json:"v,omitempty"`
+	Epoch    int64     `json:"epoch,omitempty"`
+	Snapshot *Snapshot `json:"snapshot,omitempty"`
+	Rec      *Record   `json:"rec,omitempty"`
+	ID       string    `json:"id,omitempty"`
+	Seq      int64     `json:"seq,omitempty"`
+	Dup      bool      `json:"dup,omitempty"`
+	Code     string    `json:"code,omitempty"`
+	Msg      string    `json:"msg,omitempty"`
+}
+
+// Error codes of an err message.
+const (
+	CodeFenced     = "fenced"
+	CodeExited     = "exited"
+	CodeBadRequest = "bad_request"
+	// CodeFailed: the command was journaled but not carried out (a stdin
+	// write failed, stdin was closed, the signal failed).
+	CodeFailed = "failed"
+)
+
+var (
+	// ErrFenced: a newer controller attached; this one may not write.
+	ErrFenced = errors.New("keeper: fenced by a newer controller")
+	// ErrFailed: the keeper could not carry the command out (CodeFailed).
+	ErrFailed = errors.New("keeper: command failed")
+	// ErrExited: the agent has ended.
+	ErrExited = errors.New("keeper: agent exited")
+	// ErrUncertain: the connection ended before the keeper answered a
+	// command, so whether it reached the agent is unknown. Resend it with the
+	// same id after a new attach, or look it up in Snapshot.Commands.
+	ErrUncertain = errors.New("keeper: command outcome unknown")
+	// ErrVersion: the keeper speaks another protocol version.
+	ErrVersion = errors.New("keeper: protocol version mismatch")
+)
+
+// Signal names.
+const (
+	SigInterrupt = "interrupt"
+	SigTerminate = "terminate"
+	SigKill      = "kill"
+)
