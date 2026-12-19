@@ -199,7 +199,8 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	go k.serve()
-	go k.writeStdin()
+	stdinDone := make(chan struct{})
+	go func() { k.writeStdin(); close(stdinDone) }()
 	readDone := make(chan struct{})
 	go func() { k.readStdout(stdoutR); close(readDone) }()
 	errDone := make(chan struct{})
@@ -231,6 +232,9 @@ func Run(ctx context.Context, cfg Config) error {
 	stdoutR.Close()
 	stderrR.Close()
 	k.stopStdin()
+	// Every queued command's done record goes before the exit record: a
+	// controller stops reading at the exit.
+	<-stdinDone
 	ferr := k.finish(state, werr)
 
 	select {
@@ -403,6 +407,11 @@ func (k *keeper) settleLocked(o *outcome, code, msg string) {
 			// controller replaying it could not tell it from one in flight.
 			// The keeper refuses every later attach.
 			k.broken = fmt.Errorf("%w: the outcome of command %q (seq %d) was not journaled: %v", ErrBroken, o.id, o.seq, err)
+			// No controller can take the agent over now: end it rather than
+			// leave it running unattended.
+			if k.running {
+				k.endAgentLocked("journal broken")
+			}
 			if k.ctl != nil {
 				k.ctl.close()
 				k.ctl = nil

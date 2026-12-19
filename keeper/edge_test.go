@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -503,5 +505,50 @@ func TestAttachBroken(t *testing.T) {
 	defer cancel()
 	if _, err := Attach(ctx, d, 0); !errors.Is(err, ErrBroken) {
 		t.Fatalf("attach: %v", err)
+	}
+}
+
+// The agent exits with writes still queued: each gets its done record, and
+// all of them come before the exit record.
+func TestDoneBeforeExit(t *testing.T) {
+	dir, _ := start(t, func(c *Config) {
+		c.Args = []string{"sh", "-c", "sleep 0.3"}
+		c.Env = nil
+	})
+	c := attach(t, dir, 0)
+	big := strings.Repeat("z", 200<<10) // more than a pipe holds
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _, _ = c.Write(context.Background(), fmt.Sprintf("w%d", i), big)
+		}(i)
+	}
+	wg.Wait()
+	var exitSeq int64
+	for exitSeq == 0 {
+		if r := next(t, c); r.Kind == KindExit {
+			exitSeq = r.Seq
+		}
+	}
+	recs, err := ReadJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, dones := 0, 0
+	for _, r := range recs {
+		switch r.Kind {
+		case KindIn:
+			ins++
+		case KindDone:
+			dones++
+			if r.Seq > exitSeq {
+				t.Fatalf("done %d after exit %d", r.Seq, exitSeq)
+			}
+		}
+	}
+	if ins != 3 || dones != 3 {
+		t.Fatalf("ins %d dones %d", ins, dones)
 	}
 }
