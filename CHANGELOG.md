@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.0.2] - 2026-12-19
+
+First public release.
+
+### Added
+- `agent`: the provider-neutral core: `Session`, `Event`, `EventLog` (numbered, replayable), `Part`, `Approvals`, `Capabilities`.
+- `host`: many long-lived sessions in one process: registry and resume across restarts, replay from a seq, approvals by id, model/mode changes, sub-agent tasks, spend caps, idle eviction, worktrees. `host/hosttest`: a fake session and the conformance suite every provider passes.
+- `providers/claude`: the Claude Code provider: `runner` (one-shot), `client` (interactive sessions and the control protocol), `claudehost`, `claudecli`, `sessions`, `clitest`.
+- `flow/graph` (execution graphs, durable runs), `flow/fleet` (worker pool over worktrees), `eval`, `recording`.
+- `transport` (local, docker, ssh, Docker/Apple/sbx sandboxes), `gateway`, `tools`, `permissions`, `budget`, `mcp`, `workspace`, `signal`.
+- `cmd/cag`, `cmd/cag-gateway`; `otel/` and `temporal/` as their own modules.
+
+### Removed
+- v0.0.1 is retracted: it was tagged before the history was squashed. Use v0.0.2.
+
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.2...HEAD
+[0.0.2]: https://github.com/i-am-hero-dev/agents/releases/tag/v0.0.2

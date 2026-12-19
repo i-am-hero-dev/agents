@@ -1,0 +1,24 @@
+# Binaries and build output
+*.exe
+*.test
+*.out
+/bin/
+
+# Local scratch
+mcp.demo.json
+*.local
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# goreleaser
+dist/
+
+# Local notes
+todo.md
+
+# Local secrets (cerber endpoint/key for examples)
+.env
+.env.*

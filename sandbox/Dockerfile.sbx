@@ -1,0 +1,18 @@
+# Reference agent image for transport.SbxSandbox (Docker Sandboxes microVMs).
+# Same pinned Claude Code CLI as Dockerfile, with what sbx requires of an image:
+# a user named "agent" at uid 1000 whose home is /home/agent (sbx chowns the
+# clone workspace to agent:agent). procps gives `ps`, which the run
+# terminator (transport.Terminator) walks to stop claude and its children.
+#   docker build -f sandbox/Dockerfile.sbx -t agents/agent-sbx:2.1.332 sandbox/
+FROM node:22-bookworm-slim
+ARG CLAUDE_CODE_VERSION=2.1.332
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates procps \
+ && rm -rf /var/lib/apt/lists/* \
+ && npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
+ && npm cache clean --force \
+ && usermod -l agent -d /home/agent -m node \
+ && groupmod -n agent node
+USER agent
+ENV HOME=/home/agent DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+WORKDIR /home/agent
+ENTRYPOINT []

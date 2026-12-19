@@ -1,0 +1,484 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
+	"github.com/i-am-hero-dev/agents/providers/claude/sessions"
+	"github.com/i-am-hero-dev/agents/transport"
+)
+
+// SessionConfig configures a Session: the Config of every claude process it
+// starts, plus the session's identity and lifecycle.
+type SessionConfig struct {
+	// Config is used for each process. SessionID, Resume and ForkSession must
+	// be empty: the Session sets them. Config.OnEvent receives the events of
+	// every process of the session plus EventStarted / EventStopped, one at a
+	// time, in order per process.
+	Config
+
+	// ID is the session id (a UUID). Empty: NewSessionID().
+	ID string
+	// Existing says ID already has a transcript (a session started earlier,
+	// e.g. before the host restarted): the first process opens it with
+	// --resume instead of --session-id.
+	Existing bool
+
+	// IdleTimeout stops the process once no turn has run for this long; the
+	// next Send starts it again with --resume. 0: never. The session keeps
+	// its lock while idle.
+	IdleTimeout time.Duration
+
+	// LockDir is where the session's lock file lives (see LockSession);
+	// ProjectDir(WorkDir) puts it next to the transcript. Empty: no lock, and
+	// nothing stops a second process from opening the same session.
+	LockDir string
+	// Holder is written into the lock file for whoever finds it held.
+	// Default "agents pid <pid>".
+	Holder string
+}
+
+// Session is a long-lived conversation that a host keeps open across many
+// turns and across claude processes. It starts a process on first use, and
+// again with --resume after the process died (crash, OOM, kill) or was
+// stopped for being idle. Release hands it to someone else (a person in a
+// terminal); the next Send or Reacquire takes it back. Methods are safe for
+// concurrent use.
+type Session struct {
+	cfg     SessionConfig
+	onEvent func(Event)
+	emitMu  sync.Mutex
+
+	mu     sync.Mutex
+	cur    atomic.Pointer[Client] // written under mu; read freely
+	lock   *SessionLock
+	closed bool
+	idle   *time.Timer
+
+	hasTranscript atomic.Bool
+	lastActive    atomic.Int64 // unix nanos of the last event or Send
+	procs         int          // processes started; under mu
+}
+
+// OpenSession prepares a session. It starts no process and takes no lock;
+// the first Send (or Reacquire) does.
+func OpenSession(cfg SessionConfig) (*Session, error) {
+	if cfg.SessionID != "" || cfg.Resume != "" || cfg.ForkSession {
+		return nil, errors.New("client: SessionConfig manages SessionID/Resume/ForkSession; set ID (and Existing) instead")
+	}
+	if cfg.ID == "" {
+		cfg.ID = NewSessionID()
+	}
+	if !uuidRe.MatchString(cfg.ID) {
+		return nil, fmt.Errorf("client: session ID %q is not a UUID", cfg.ID)
+	}
+	if cfg.Holder == "" {
+		cfg.Holder = fmt.Sprintf("agents pid %d", os.Getpid())
+	}
+	s := &Session{cfg: cfg, onEvent: cfg.OnEvent}
+	s.hasTranscript.Store(cfg.Existing)
+	return s, nil
+}
+
+// ID is the session id.
+func (s *Session) ID() string { return s.cfg.ID }
+
+// Busy reports whether a turn is running.
+func (s *Session) Busy() bool {
+	c := s.cur.Load()
+	return c != nil && c.Busy()
+}
+
+// Active reports whether the agent is doing anything: a turn runs, a
+// message waits, or a background task (a sub-agent) runs (Client.Active).
+// The idle timer never stops an active session.
+func (s *Session) Active() bool {
+	c := s.cur.Load()
+	return c != nil && !isDone(c) && c.Active()
+}
+
+// Tasks returns the background tasks of the running process
+// (Client.Tasks); none when no process runs.
+func (s *Session) Tasks() []claudecli.TaskEvent {
+	c := s.cur.Load()
+	if c == nil || isDone(c) {
+		return nil
+	}
+	return c.Tasks()
+}
+
+// StopTask stops one background task of the running process
+// (Client.StopTask). With no process running there is nothing to stop.
+func (s *Session) StopTask(ctx context.Context, taskID string) error {
+	c := s.cur.Load()
+	if c == nil || isDone(c) {
+		return nil
+	}
+	return c.StopTask(ctx, taskID)
+}
+
+// Running reports whether a claude process is up.
+func (s *Session) Running() bool {
+	c := s.cur.Load()
+	return c != nil && !isDone(c)
+}
+
+func isDone(c *Client) bool {
+	select {
+	case <-c.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// emit hands one event to the caller's OnEvent, never two at once.
+func (s *Session) emit(e Event) {
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	s.lastActive.Store(e.Time.UnixNano())
+	if e.Kind == EventStream && e.Stream.IsResult() {
+		s.armIdle()
+	}
+	if s.onEvent == nil {
+		return
+	}
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+	s.onEvent(e)
+}
+
+// sawLine runs on the read loop for every line, before OnEvent: once the CLI
+// has taken a message the transcript exists, so a restart must resume it
+// rather than start a new one. Recorded here, not in emit, so a dead process
+// whose last events still wait for a slow OnEvent is restarted right.
+func (s *Session) sawLine(ev *claudecli.StreamEvent) {
+	switch ev.Type {
+	case "user", "assistant", "result":
+		s.hasTranscript.Store(true)
+	}
+}
+
+// ensure returns a live process, starting one (taking the lock first) when
+// there is none. Callers hold s.mu.
+func (s *Session) ensure(ctx context.Context) (*Client, error) {
+	if s.closed {
+		return nil, errors.New("client: session is closed")
+	}
+	if c := s.cur.Load(); c != nil {
+		if !isDone(c) {
+			return c, nil
+		}
+		_ = c.Close() // reap the dead one; its exit was already reported
+		s.cur.Store(nil)
+	}
+	locked := false // this call took the lock: drop it again if New fails
+	if s.cfg.LockDir != "" && s.lock == nil {
+		l, err := LockSession(s.cfg.LockDir, s.cfg.ID, s.cfg.Holder)
+		if err != nil {
+			return nil, err
+		}
+		s.lock, locked = l, true
+	}
+	cfg := s.cfg.Config
+	resumed := s.hasTranscript.Load()
+	if resumed {
+		cfg.Resume = s.cfg.ID
+	} else {
+		cfg.SessionID = s.cfg.ID
+	}
+	proc := s.procs + 1 // counted once it started: a failed start has no events
+	cfg.OnEvent = func(e Event) { e.Proc = proc; s.emit(e) }
+	cfg.onRead = s.sawLine
+	cfg.startEvent = &Event{Kind: EventStarted, Resumed: resumed}
+	c, err := New(ctx, cfg)
+	if err != nil {
+		if locked {
+			_ = s.lock.Unlock()
+			s.lock = nil
+		}
+		return nil, err
+	}
+	s.procs = proc
+	s.cur.Store(c)
+	return c, nil
+}
+
+// Send starts the process if needed (see Session) and writes a user message
+// without waiting for the reply (Client.Send). While someone else holds the
+// session's lock it returns a *HeldError and starts nothing.
+func (s *Session) Send(ctx context.Context, prompt string) error {
+	return s.sendWith(ctx, func(c *Client) error { return c.Send(ctx, prompt) })
+}
+
+// sendWith starts the process if needed and writes one message with send.
+func (s *Session) sendWith(ctx context.Context, send func(*Client) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, err := s.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	if err := send(c); err != nil {
+		if !isDone(c) {
+			return err
+		}
+		// The process died between the check and the write: once more.
+		if c, err = s.ensure(ctx); err != nil {
+			return err
+		}
+		if err := send(c); err != nil {
+			return err
+		}
+	}
+	s.lastActive.Store(time.Now().UnixNano())
+	s.armIdleLocked()
+	return nil
+}
+
+// SendParts is Send for a message with images and file references
+// (Client.SendParts). Parts are checked before the process is started.
+func (s *Session) SendParts(ctx context.Context, parts []Part) error {
+	if _, _, err := blocks(parts); err != nil {
+		return err
+	}
+	return s.sendWith(ctx, func(c *Client) error { return c.SendParts(ctx, parts) })
+}
+
+// Query is Send plus a wait for the turn's result (Client.Query).
+func (s *Session) Query(ctx context.Context, prompt string, onEvent func(claudecli.StreamEvent)) (*Turn, error) {
+	s.mu.Lock()
+	c, err := s.ensure(ctx)
+	// Before unlocking, so an idle check cannot stop the process in between.
+	s.lastActive.Store(time.Now().UnixNano())
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	defer s.armIdle()
+	return c.Query(ctx, prompt, onEvent)
+}
+
+// History returns the session's conversation from its transcript, for a UI
+// that connects late (sessions.History). It reads where a local CLI run with
+// Config.Env writes (transport.LocalProjectsDir: CLAUDE_CONFIG_DIR or HOME,
+// from Env first, then this process), so it sees a session run by the Local
+// transport, not one inside a container or on another host. A session that
+// has not taken a message yet has no transcript: History then returns an
+// empty list.
+func (s *Session) History(opt sessions.HistoryOptions) ([]sessions.Message, error) {
+	root := transport.LocalProjectsDir(s.cfg.Env, s.cfg.WorkDir)
+	if root == "" {
+		return nil, errors.New("client: no HOME to find the transcript under")
+	}
+	p, err := sessions.TranscriptPath(root, s.cfg.WorkDir, s.cfg.ID)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := sessions.History(p, opt)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return msgs, err
+}
+
+// SetModel switches the model: at once in a running process (Client.SetModel),
+// and for every process started later.
+func (s *Session) SetModel(ctx context.Context, model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cur.Load(); c != nil && !isDone(c) {
+		if err := c.SetModel(ctx, model); err != nil {
+			return err
+		}
+	}
+	s.cfg.Model = model
+	return nil
+}
+
+// SetPermissionMode switches the permission mode: at once in a running
+// process (Client.SetPermissionMode), and for every process started later.
+// With no process running, the mode is not checked until the next start.
+func (s *Session) SetPermissionMode(ctx context.Context, mode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cur.Load(); c != nil && !isDone(c) {
+		if err := c.SetPermissionMode(ctx, mode); err != nil {
+			return err
+		}
+	}
+	s.cfg.PermissionMode = mode
+	return nil
+}
+
+// Compact compacts the conversation (starting the process if needed) and
+// waits until it is done.
+func (s *Session) Compact(ctx context.Context) error {
+	_, err := s.Query(ctx, "/compact", nil)
+	return err
+}
+
+// Interrupt stops the running turn, if any.
+func (s *Session) Interrupt(ctx context.Context) error {
+	c := s.cur.Load()
+	if c == nil || isDone(c) {
+		return nil
+	}
+	return c.Interrupt(ctx)
+}
+
+// Release hands the session over: it interrupts a running turn, closes the
+// process cleanly (stdin EOF, so the CLI flushes the transcript) and drops
+// the lock. A terminal can then take the lock and run claude --resume <id>.
+// The next Send or Reacquire takes the session back.
+func (s *Session) Release(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stop(ctx, "release")
+}
+
+// Reacquire takes the session back after Release: it takes the lock and
+// starts the process with --resume. It returns a *HeldError while someone
+// else holds the lock.
+func (s *Session) Reacquire(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.ensure(ctx); err != nil {
+		return err
+	}
+	// A process nobody sends to must still stop after IdleTimeout.
+	s.lastActive.Store(time.Now().UnixNano())
+	s.armIdleLocked()
+	return nil
+}
+
+// Stop ends the process now, as IdleTimeout would (interrupting a running
+// turn first), and keeps the session: the next Send or Query starts it again
+// with --resume. A host uses it to cap how many processes run at once.
+func (s *Session) Stop(ctx context.Context) error {
+	_, err := s.StopProc(ctx)
+	return err
+}
+
+// StopProc is Stop that also says which process it stopped: the newest
+// one (Event.Proc; 0 when none ever started), read under the same lock, so
+// a start in between cannot mix them up. Its EventExited is its last event.
+func (s *Session) StopProc(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// The newest process even when it has gone already (it died, or an
+	// earlier Stop gave up waiting): its last events may still be on their
+	// way, and the caller can wait for its EventExited.
+	return s.procs, s.stop(ctx, "stop")
+}
+
+// Close stops the process and drops the lock for good.
+func (s *Session) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	err := s.stop(context.Background(), "close")
+	s.closed = true
+	if s.idle != nil {
+		s.idle.Stop()
+	}
+	return err
+}
+
+// interruptWait bounds how long stop waits for an interrupted turn to end.
+var interruptWait = 10 * time.Second
+
+// stop ends the process (interrupting a turn first) and drops the lock.
+// Callers hold s.mu.
+func (s *Session) stop(ctx context.Context, why string) error {
+	c := s.cur.Swap(nil)
+	var err error
+	if c != nil && !isDone(c) {
+		// Interrupt a running turn, and background tasks too: with stdin
+		// closed the CLI would wait for every task (and the turn it starts
+		// after them) before it exits; interrupted, it kills them and exits
+		// at once (verified on 2.1.352).
+		interrupted := c.Active()
+		if interrupted {
+			ictx, cancel := context.WithTimeout(ctx, interruptWait)
+			if c.Interrupt(ictx) == nil {
+				for c.Active() && ictx.Err() == nil {
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+			cancel()
+		}
+		c.enqueue(Event{Kind: EventStopped, Text: why}) // in order, before EventExited
+		err = c.Close()
+		// The CLI exits 1 after an interrupted turn (verified on 2.1.352):
+		// that is the stop working, not a failure.
+		var exit *exec.ExitError
+		if interrupted && errors.As(err, &exit) {
+			err = nil
+		}
+	} else if c != nil {
+		_ = c.Close()
+	}
+	if uerr := s.lock.Unlock(); uerr != nil && err == nil {
+		err = uerr
+	}
+	s.lock = nil
+	return err
+}
+
+// armIdle (re)starts the idle timer.
+func (s *Session) armIdle() {
+	if s.cfg.IdleTimeout <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.armIdleLocked()
+}
+
+// armIdleLocked is armIdle for callers that hold s.mu.
+func (s *Session) armIdleLocked() {
+	d := s.cfg.IdleTimeout
+	if d <= 0 || s.closed {
+		return
+	}
+	if s.idle == nil {
+		s.idle = time.AfterFunc(d, s.idleCheck)
+		return
+	}
+	s.idle.Reset(d)
+}
+
+// idleCheck stops the process when no turn runs and nothing happened for
+// IdleTimeout; otherwise it looks again when that much time has passed.
+func (s *Session) idleCheck() {
+	d := s.cfg.IdleTimeout
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.cur.Load()
+	if s.closed || c == nil || isDone(c) {
+		return
+	}
+	quiet := time.Since(time.Unix(0, s.lastActive.Load()))
+	if c.Active() || quiet < d {
+		wait := d - quiet
+		if c.Active() || wait <= 0 {
+			wait = d
+		}
+		s.idle.Reset(wait)
+		return
+	}
+	s.cur.Store(nil)
+	c.enqueue(Event{Kind: EventStopped, Text: "idle"})
+	_ = c.Close()
+}

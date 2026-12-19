@@ -1,0 +1,844 @@
+// Package client provides an interactive, multi-turn session with the Claude
+// CLI over its bidirectional stream-json protocol. Unlike runner (one process
+// per call), a Client keeps a single `claude` process alive and feeds it user
+// turns on stdin, reading streamed events on stdout — the Go analogue of the
+// Python SDK's ClaudeSDKClient. It supports mid-session interrupts and full
+// conversational context across turns.
+//
+// # Human-in-the-loop questions
+//
+// The CLI's built-in AskUserQuestion tool lets the model ask the user a
+// multiple-choice question. Set Config.OnAskUser to answer it:
+//
+//	OnAskUser: func(ctx context.Context, qs []client.Question) (map[string]string, error) {
+//		return map[string]string{qs[0].Question: qs[0].Options[0].Label}, nil
+//	}
+//
+// Answers are keyed by question text; a multi-select answer joins the chosen
+// labels with ", "; free text is allowed. AnswerFromStdin builds a terminal
+// implementation. OnAskUser wins over CanUseTool for AskUserQuestion only.
+// An error from the callback denies the tool call with the error message.
+//
+// Other tools: OnAskUser alone does NOT approve them. Unless CanUseTool is set,
+// every other tool call that reaches the SDK is denied, unless
+// PermissionMode is "bypassPermissions" or SkipPermissions is set. Set
+// CanUseTool to decide them yourself, or pick a permissive mode explicitly.
+package client
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/internal/cliout"
+	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
+	"github.com/i-am-hero-dev/agents/transport"
+)
+
+// Config configures a Client. Zero values get sane defaults in New.
+type Config struct {
+	Binary          string              // default "claude" (feeds the default transport)
+	Transport       transport.Transport // how the binary is launched; default transport.Local{Binary}
+	Model           string              // default "sonnet"
+	WorkDir         string              // subprocess working dir
+	SystemPrompt    string              // --system-prompt
+	AllowedTools    []string            // repeated --allowedTools
+	MCPConfigPath   string              // --mcp-config
+	PermissionMode  string              // --permission-mode
+	SkipPermissions bool                // --dangerously-skip-permissions (default true)
+	MaxTurns        int                 // --max-turns (default 50)
+	Entrypoint      string              // CLAUDE_CODE_ENTRYPOINT
+	Env             []string            // extra env
+	ExtraArgs       []string            // verbatim passthrough
+	StartTimeout    time.Duration       // bound on process startup (default 30s)
+
+	// SessionID starts a new session under this id (--session-id). It must be
+	// a UUID; NewSessionID makes one. A host that picks the id up front can
+	// reopen the session later with Resume, after its own restart.
+	SessionID string
+
+	// Resume reopens an existing session by id (--resume): the conversation
+	// so far is loaded and the next turn continues it. Set either SessionID
+	// or Resume, not both, unless ForkSession is set.
+	Resume string
+
+	// ForkSession, with Resume, continues the old conversation under a new
+	// session id (--fork-session) and leaves the old transcript as it was.
+	// The new id is SessionID when set, otherwise one the CLI picks (read it
+	// from Turn.SessionID).
+	ForkSession bool
+
+	// IncludePartialMessages enables token-level streaming
+	// (--include-partial-messages): Query's onEvent additionally receives
+	// "stream_event" lines whose TextDelta()/ThinkingDelta() carry increments.
+	IncludePartialMessages bool
+
+	// IncludeHookEvents enables --include-hook-events: hook lifecycle events are
+	// surfaced in the stream for observation.
+	IncludeHookEvents bool
+
+	// ControlTimeout bounds how long a control request (Initialize/Interrupt)
+	// waits for its acknowledgement (default 30s).
+	ControlTimeout time.Duration
+
+	// CallbackTimeout bounds how long a hook callback may run before the SDK
+	// abandons it and answers the CLI with an error (default 60s; NoTimeout
+	// for no bound). It also bounds CanUseTool / OnAskUser unless
+	// ApprovalTimeout is set. A hung callback would otherwise stall the agent.
+	CallbackTimeout time.Duration
+
+	// ApprovalTimeout bounds how long CanUseTool / OnAskUser may take to
+	// answer, e.g. while a person decides in a remote UI. 0 means
+	// CallbackTimeout; NoTimeout waits until the callback returns, the CLI
+	// withdraws the request (Interrupt) or the session ends. When it runs out
+	// the tool call is denied with ApprovalTimeoutMessage and the turn goes
+	// on; it is never allowed by default. The callback's ctx is cancelled.
+	ApprovalTimeout time.Duration
+
+	// ApprovalTimeoutMessage is the deny message the model sees when an
+	// approval times out (default: "no answer to the permission request
+	// within <d>; the tool call was denied").
+	ApprovalTimeoutMessage string
+
+	// CanUseTool, when set, is invoked for every tool call the agent attempts,
+	// to allow/deny it (the can_use_tool control callback). Setting it switches
+	// the session into permission-routing mode: --permission-prompt-tool stdio
+	// is added and --dangerously-skip-permissions is dropped.
+	CanUseTool CanUseToolFunc
+
+	// OnAskUser, when set, answers the CLI's built-in AskUserQuestion tool: the
+	// agent's questions are handed to this callback and the returned answers
+	// (question text -> chosen answer) are fed back to the model. It takes
+	// precedence over CanUseTool for AskUserQuestion only; every other tool goes
+	// to CanUseTool. Setting it enables permission routing like CanUseTool.
+	//
+	// WITHOUT CanUseTool the SDK denies every other tool call that reaches it
+	// (the deny message says to set CanUseTool or a permissive mode), unless
+	// PermissionMode is "bypassPermissions" or SkipPermissions is true, in which
+	// case they are allowed. The CLI still auto-approves what the mode itself
+	// permits without asking. Set CanUseTool to take control of other tools.
+	OnAskUser AskUserFunc
+
+	// startEvent, when set, is the first event of the process (a Session's
+	// EventStarted), queued before anything the process writes.
+	startEvent *Event
+
+	// onRead, when set, sees every stream line as it is read, before the
+	// event queue: a Session uses it to know a transcript exists even when
+	// its OnEvent lags behind.
+	onRead func(*claudecli.StreamEvent)
+
+	// denyOtherTools is set by applyClientDefaults: OnAskUser without CanUseTool
+	// and without a permissive mode (bypassPermissions / SkipPermissions).
+	denyOtherTools bool
+
+	// Hooks registers hook callbacks keyed by event name ("PreToolUse",
+	// "PostToolUse", "Stop", …). Declared to the CLI via the initialize
+	// handshake; the CLI then calls them over the control protocol.
+	Hooks map[string][]HookMatcher
+
+	// Agents declares custom subagents inline (keyed by name), sent via the
+	// initialize handshake. The main agent can delegate to them via the Task
+	// tool — no .claude/agents files needed.
+	Agents map[string]AgentDefinition
+
+	// Skills is an allowlist of skill names available to the session, sent via
+	// initialize. Nil means no restriction (all available skills).
+	Skills []string
+
+	// StderrFunc, when set, is called for each line the CLI writes to stderr, as
+	// it is written, and the SDK stops forwarding stderr to the parent process.
+	// This is the seam for capturing CLI diagnostics into a structured logger.
+	// When nil, stderr is forwarded to os.Stderr — which a caller that doesn't
+	// tail its own stderr will never see. It runs inline on the stderr reader —
+	// keep it quick. (The session's exit error carries a stderr snippet either
+	// way; see Close.)
+	StderrFunc func(line string)
+
+	// OnEvent, when set, receives every Event of the session in order: each
+	// line the CLI writes, each message sent, and the process exit, for the
+	// whole life of the process, not only during a Query. It is the seam for a
+	// host that streams a session to a UI. It runs on one goroutine of the
+	// client, which also feeds Query: keep it quick (copy and return).
+	OnEvent func(Event)
+
+	Logger *slog.Logger
+}
+
+// Turn is the outcome of a single Query.
+type Turn struct {
+	// Text is the assistant's final result text for this turn.
+	Text string
+	// SessionID is the session this turn belongs to.
+	SessionID string
+	// TotalCostUSD is the cumulative cost reported at the turn's result.
+	TotalCostUSD float64
+	// NumTurns is the agentic turn count reported by the CLI.
+	NumTurns int
+	// IsError is true when the CLI reported a result-level error.
+	IsError bool
+	// Events are all stream events observed during this turn, in order.
+	Events []claudecli.StreamEvent
+}
+
+// Client is an interactive Claude session. It is NOT safe for concurrent
+// Query calls — turns are sequential — but Interrupt and Close may be called
+// from other goroutines.
+type Client struct {
+	cfg        Config
+	proc       transport.Process
+	stdin      io.WriteCloser
+	stderrTail *tailBuffer
+
+	busy atomic.Bool // a turn is running or a message waits (see Busy)
+
+	// results counts the result lines read so far. Each event carries the
+	// count at the time it was read (Event.epoch), so a Query can skip the
+	// events of turns that ended before it started, even when the pump has
+	// not handed them out yet.
+	results atomic.Int64
+
+	// Turn accounting by the CLI's echoes (--replay-user-messages), under
+	// turnMu: sent counts messages written, taken the echoes read, open is
+	// true from an echo to the next result. A CLI (or a fake) that never
+	// echoes leaves echoing false: then busy runs from a write to the next
+	// result, as before echoes were used.
+	sendMu    sync.Mutex // one Send at a time: write order = sequence order
+	turnMu    sync.Mutex
+	turnCond  *sync.Cond // on turnMu; signalled when announced grows
+	sent      int64
+	announced int64 // messages whose EventSent is queued
+	taken     int64
+	open      bool
+	echoing   bool
+	// tasks are the background tasks (sub-agents, shell commands) running
+	// now, in the order they started; under turnMu. See Tasks.
+	tasks []claudecli.TaskEvent
+	// ownTurnDue: a background task ended while no turn ran, so the CLI
+	// will start a turn by itself; busy until its result. interrupted: an
+	// Interrupt since the last write, whose killed tasks get no such turn.
+	ownTurnDue  bool
+	interrupted bool
+
+	// waiter is the Query that wants this turn's stream events, if any.
+	waiterMu sync.Mutex
+	waiter   *turnWaiter
+	pumped   chan struct{} // closed when pump has delivered the last event
+
+	writeMu sync.Mutex // serializes writes to stdin
+	queryMu sync.Mutex // single-flight Query
+
+	reqCounter atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[string]chan *controlResponse
+
+	hookCallbacks map[string]HookCallback // callback_id -> callback
+
+	// baseCtx is the parent of every callback's context; cancelled by Close
+	// and when the process ends. inflight cancels one callback whose request
+	// the CLI withdrew (control_cancel_request).
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	inflightMu sync.Mutex
+	inflight   map[string]*inflightReq
+
+	waitOnce sync.Once
+	waitErr  error
+	done     chan struct{}
+	closing  chan struct{} // closed when Close starts; the pump then drops events
+	closed   atomic.Bool
+
+	// The read loop never blocks on a consumer: it appends to q and pump
+	// hands each event to OnEvent and to a waiting Query. An abandoned Query
+	// therefore cannot stall stdout, and the process can always be reaped.
+	qmu   sync.Mutex
+	qcond *sync.Cond
+	q     []Event
+	qeof  bool
+	runID string // remote-teardown tag; "" for transports without Terminator
+}
+
+const (
+	defaultBinary  = "claude"
+	defaultModel   = "sonnet"
+	defaultTurns   = 50
+	defaultStartTO = 30 * time.Second
+	scanBuf        = 64 * 1024 * 1024
+)
+
+// New starts a Claude CLI process in interactive stream-json mode.
+func New(ctx context.Context, cfg Config) (*Client, error) {
+	if err := cfg.checkSession(); err != nil {
+		return nil, err
+	}
+	applyClientDefaults(&cfg)
+
+	args := buildClientArgs(cfg)
+
+	var env []string
+	if cfg.Entrypoint != "" {
+		env = append(env, "CLAUDE_CODE_ENTRYPOINT="+cfg.Entrypoint)
+	}
+	env = append(env, cfg.Env...)
+
+	var runID string
+	if _, ok := cfg.Transport.(transport.Terminator); ok {
+		runID = transport.NewRunID()
+	}
+	// Always retain the stderr tail so a dead session can say why it died; then
+	// either hand lines to the caller's callback or keep the historical
+	// passthrough to the parent's stderr.
+	stderrTail := &tailBuffer{}
+	var stderr io.Writer
+	if cfg.StderrFunc != nil {
+		stderr = io.MultiWriter(stderrTail, &cliout.LineWriter{Fn: cfg.StderrFunc})
+	} else {
+		stderr = io.MultiWriter(stderrTail, os.Stderr)
+	}
+
+	proc, err := transport.Start(ctx, cfg.Transport, args, transport.CommandOpts{
+		WorkDir: cfg.WorkDir,
+		Env:     env,
+		RunID:   runID,
+	}, transport.Stdio{Stderr: stderr})
+	if err != nil {
+		return nil, fmt.Errorf("start claude: %w", err)
+	}
+	stdin, stdout := proc.Stdin(), proc.Stdout()
+
+	c := &Client{
+		cfg:           cfg,
+		proc:          proc,
+		runID:         runID,
+		stdin:         stdin,
+		stderrTail:    stderrTail,
+		pumped:        make(chan struct{}),
+		pending:       make(map[string]chan *controlResponse),
+		hookCallbacks: make(map[string]HookCallback),
+		done:          make(chan struct{}),
+		closing:       make(chan struct{}),
+	}
+	c.qcond = sync.NewCond(&c.qmu)
+	c.turnCond = sync.NewCond(&c.turnMu)
+	c.baseCtx, c.baseCancel = context.WithCancel(context.Background())
+	if cfg.startEvent != nil {
+		c.enqueue(*cfg.startEvent)
+	}
+
+	go c.pump()
+	go c.readLoop(stdout)
+
+	// When permission/hook callbacks, inline agents, or a skills allowlist are
+	// configured, the CLI must learn about them via the initialize handshake
+	// before the first turn.
+	if cfg.routesPermissions() || len(cfg.Hooks) > 0 || len(cfg.Agents) > 0 || cfg.Skills != nil {
+		ictx, icancel := context.WithTimeout(ctx, cfg.StartTimeout)
+		defer icancel()
+		if _, err := c.Initialize(ictx); err != nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("initialize control protocol: %w", err)
+		}
+	}
+
+	return c, nil
+}
+
+// routesPermissions reports whether the session must route tool permission
+// prompts to the SDK (--permission-prompt-tool stdio).
+func (c Config) routesPermissions() bool { return c.CanUseTool != nil || c.OnAskUser != nil }
+
+func applyClientDefaults(cfg *Config) {
+	if cfg.Binary == "" {
+		cfg.Binary = defaultBinary
+	}
+	if cfg.Model == "" {
+		cfg.Model = defaultModel
+	}
+	if cfg.MaxTurns == 0 {
+		cfg.MaxTurns = defaultTurns
+	}
+	if cfg.StartTimeout == 0 {
+		cfg.StartTimeout = defaultStartTO
+	}
+	if cfg.ControlTimeout == 0 {
+		cfg.ControlTimeout = defaultControlTimeout
+	}
+	if cfg.Transport == nil {
+		cfg.Transport = transport.Local{Binary: cfg.Binary}
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	// Permission routing wins: with a can_use_tool callback the SDK must see
+	// permission prompts, so never bypass them.
+	if cfg.routesPermissions() {
+		cfg.denyOtherTools = cfg.CanUseTool == nil && !cfg.SkipPermissions &&
+			cfg.PermissionMode != "bypassPermissions"
+		cfg.SkipPermissions = false
+		if cfg.PermissionMode == "" {
+			cfg.PermissionMode = "default"
+		}
+		return
+	}
+	// Otherwise SkipPermissions defaults to true unless a permission mode is
+	// set — New cannot distinguish unset from false, so the documented default
+	// is true and applied only when no permission mode is requested.
+	if !cfg.SkipPermissions && cfg.PermissionMode == "" {
+		cfg.SkipPermissions = true
+	}
+}
+
+func buildClientArgs(cfg Config) []string {
+	args := []string{
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		// The CLI echoes each user message when it takes it into a turn: the
+		// echo, not the time of the write, says which turn a message is in.
+		"--replay-user-messages",
+		"--model", cfg.Model,
+		"--max-turns", strconv.Itoa(cfg.MaxTurns),
+	}
+	if cfg.SkipPermissions {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if cfg.PermissionMode != "" {
+		args = append(args, "--permission-mode", cfg.PermissionMode)
+	}
+	if cfg.routesPermissions() {
+		// Route tool-permission prompts to us over the control protocol.
+		args = append(args, "--permission-prompt-tool", "stdio")
+	}
+	if cfg.Resume != "" {
+		args = append(args, "--resume", cfg.Resume)
+		if cfg.ForkSession {
+			args = append(args, "--fork-session")
+		}
+	}
+	if cfg.SessionID != "" {
+		args = append(args, "--session-id", cfg.SessionID)
+	}
+	if cfg.MCPConfigPath != "" {
+		args = append(args, "--mcp-config", cfg.MCPConfigPath)
+	}
+	for _, tool := range cfg.AllowedTools {
+		args = append(args, "--allowedTools", tool)
+	}
+	if cfg.SystemPrompt != "" {
+		args = append(args, "--system-prompt", cfg.SystemPrompt)
+	}
+	if cfg.IncludePartialMessages {
+		args = append(args, "--include-partial-messages")
+	}
+	if cfg.IncludeHookEvents {
+		args = append(args, "--include-hook-events")
+	}
+	args = append(args, cfg.ExtraArgs...)
+	return args
+}
+
+// readLoop scans stdout, routes control_response lines to the pending waiter
+// for their request_id, and fans the rest out on c.events as stream events,
+// until EOF. Then it records the process exit status and closes the channels.
+func (c *Client) readLoop(stdout io.Reader) {
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, scanBuf), scanBuf)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		cp := make([]byte, len(line))
+		copy(cp, line)
+
+		// Lightweight type probe before full parsing.
+		var probe struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(cp, &probe)
+
+		if probe.Type == "control_response" {
+			c.routeControlResponse(cp)
+			continue
+		}
+		if probe.Type == "control_cancel_request" {
+			c.handleControlCancel(cp)
+			continue
+		}
+		if probe.Type == "control_request" {
+			// CLI is asking us to decide something (permission/hook). Handle
+			// off the read loop so a slow callback doesn't stall stdout.
+			c.startControl(cp)
+			continue
+		}
+		if ev := claudecli.ParseStreamLine(cp); ev != nil {
+			if c.cfg.onRead != nil {
+				c.cfg.onRead(ev)
+			}
+			c.enqueue(c.account(ev))
+		}
+	}
+	werr := c.proc.Wait()
+	c.waitOnce.Do(func() { c.waitErr = werr })
+	c.failPending(fmt.Errorf("process ended"))
+	c.baseCancel()
+	c.turnMu.Lock()
+	c.busy.Store(false)
+	c.tasks, c.ownTurnDue = nil, false // the process took them with it
+	c.turnMu.Unlock()
+	c.enqueue(Event{Kind: EventExited, Err: c.exitErr()})
+	c.qmu.Lock()
+	c.qeof = true
+	c.qcond.Signal()
+	c.qmu.Unlock()
+	close(c.done)
+}
+
+func (c *Client) enqueue(ev Event) {
+	if ev.Time.IsZero() {
+		ev.Time = time.Now()
+	}
+	c.qmu.Lock()
+	if c.qeof { // nothing follows EventExited
+		c.qmu.Unlock()
+		return
+	}
+	c.q = append(c.q, ev)
+	c.qcond.Signal()
+	c.qmu.Unlock()
+}
+
+// account updates the turn state for one line read from the CLI and returns
+// its event. Only the read loop calls it.
+func (c *Client) account(ev *claudecli.StreamEvent) Event {
+	c.turnMu.Lock()
+	defer c.turnMu.Unlock()
+	if ev.Type == "user" && ev.IsReplay {
+		// The CLI can echo a message before Send has queued its EventSent;
+		// wait for that, so EventSent always comes first. (Send queues it
+		// right after the write and takes no other lock in between.)
+		for c.turnCond != nil && c.announced <= c.taken && c.taken < c.sent {
+			c.turnCond.Wait()
+		}
+		// The CLI took a message: into the running turn when one is open,
+		// else as the start of a new turn.
+		steer := c.open
+		c.taken++
+		c.open, c.echoing = true, true
+		c.busy.Store(true)
+		return Event{Kind: EventAccepted, Stream: ev, Text: userText(ev), Steer: steer}
+	}
+	e := Event{Kind: EventStream, Stream: ev, epoch: c.results.Load(), taken: c.taken, echoing: c.echoing}
+	if t := ev.Task(); t != nil {
+		known := slices.IndexFunc(c.tasks, func(o claudecli.TaskEvent) bool { return o.TaskID == t.TaskID })
+		switch {
+		// Gone at its notification, not at a task_updated before it: the
+		// notification is what announces the CLI's own turn, so the
+		// session never looks idle in between.
+		case t.Kind == "notification" && known >= 0:
+			c.tasks = slices.Delete(c.tasks, known, known+1)
+		case t.Kind == "started" && known < 0:
+			c.tasks = append(c.tasks, *t)
+		}
+		if t.Kind == "notification" && t.ParentTaskID == "" && c.echoing && !c.open && !c.interrupted {
+			// A task of the main agent's ended (a sub-agent's own command
+			// does not count): the CLI tells the agent with a turn of its
+			// own; until it starts
+			// (system/init) nothing would show that it is coming, and a
+			// message sent now is folded into it (verified on 2.1.352).
+			c.ownTurnDue = true
+			c.busy.Store(true)
+		}
+	}
+	if ev.Type == "system" && ev.Subtype == "init" && c.echoing && !c.open && (c.taken >= c.sent || c.ownTurnDue) {
+		// A turn with no message of ours: the CLI starts one by itself when
+		// a background task ends (verified on 2.1.352). It is busy like any
+		// other, and a message sent now is folded into it; one sent after
+		// the task's notification (ownTurnDue) is too, so its echo is a
+		// steer even though it was written before this init.
+		c.open = true
+		c.busy.Store(true)
+	}
+	if ev.IsResult() {
+		c.open, c.ownTurnDue = false, false
+		c.results.Add(1)
+		// A message written but not yet taken starts the next turn.
+		c.busy.Store(c.echoing && c.taken < c.sent)
+	}
+	return e
+}
+
+// userText is the text of a user line's message.
+func userText(ev *claudecli.StreamEvent) string {
+	var m struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(ev.Message, &m) != nil {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(m.Content, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(m.Content, &blocks)
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// turnWaiter is a Query waiting for the stream events of its turn.
+type turnWaiter struct {
+	from int64 // results read when the Query started; older events are not its own
+	seq  int64 // its message's number (Client.sent), once written; under waiterMu
+	ch   chan *claudecli.StreamEvent
+	gone chan struct{} // closed when the Query returns
+}
+
+// pump hands queued events, in order, to OnEvent and to the waiting Query,
+// and closes c.pumped once the read loop has ended and the queue is drained.
+// Stream events that arrive while no Query waits go to OnEvent only.
+func (c *Client) pump() {
+	defer close(c.pumped)
+	for {
+		c.qmu.Lock()
+		for len(c.q) == 0 && !c.qeof {
+			c.qcond.Wait()
+		}
+		if len(c.q) == 0 {
+			c.qmu.Unlock()
+			return
+		}
+		ev := c.q[0]
+		c.q[0] = Event{}
+		c.q = c.q[1:]
+		c.qmu.Unlock()
+		if c.cfg.OnEvent != nil {
+			c.cfg.OnEvent(ev)
+		}
+		if ev.Kind != EventStream {
+			continue
+		}
+		c.waiterMu.Lock()
+		w := c.waiter
+		ok := w != nil && w.wants(ev)
+		c.waiterMu.Unlock()
+		if !ok {
+			continue
+		}
+		select {
+		case w.ch <- ev.Stream:
+		case <-w.gone:
+		case <-c.closing:
+		}
+	}
+}
+
+// wants reports whether a stream event belongs to the waiting Query's turn.
+// When the CLI echoes, that is everything read after the echo of the Query's
+// own message, so a result the CLI printed before taking the message (the end
+// of an earlier turn) is never taken for its answer. Without echoes it is
+// everything read after the Query started. Callers hold waiterMu.
+func (w *turnWaiter) wants(ev Event) bool {
+	if ev.echoing {
+		return w.seq > 0 && ev.taken >= w.seq
+	}
+	return ev.epoch >= w.from
+}
+
+// userMessage is the stdin envelope for a user turn.
+type userMessage struct {
+	Type    string          `json:"type"`
+	Message userMessageBody `json:"message"`
+}
+type userMessageBody struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"` // a string, or []inputBlock
+}
+
+func (c *Client) writeLine(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("marshal: %w", err)
+	}
+	b = append(b, '\n')
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if _, err := c.stdin.Write(b); err != nil {
+		return fmt.Errorf("write stdin: %w", err)
+	}
+	return nil
+}
+
+// Query sends a user turn (as Send does) and blocks until the next result
+// event, returning the accumulated Turn. onEvent, if non-nil, is called for
+// every stream event of this turn (assistant deltas, system, result) as they
+// arrive — the seam for live UI or heartbeats. Concurrent Query calls are
+// serialized. If a turn started by Send is still running, the CLI may fold
+// this prompt into it (see EventAccepted) and Query returns at that turn's
+// result. The turn's events start at the CLI's echo of the prompt; lines the
+// CLI wrote before it took the prompt go to Config.OnEvent only, except
+// before the process's first echo (its first system/init may then be in
+// Turn.Events). A result is never taken from a turn before the prompt's.
+// Events that arrive between Query calls are not part of any Turn; see
+// Config.OnEvent.
+func (c *Client) Query(ctx context.Context, prompt string, onEvent func(claudecli.StreamEvent)) (*Turn, error) {
+	c.queryMu.Lock()
+	defer c.queryMu.Unlock()
+
+	if c.closed.Load() {
+		return nil, fmt.Errorf("client is closed")
+	}
+
+	w := &turnWaiter{ch: make(chan *claudecli.StreamEvent), gone: make(chan struct{})}
+	c.waiterMu.Lock()
+	w.from = c.results.Load()
+	c.waiter = w
+	c.waiterMu.Unlock()
+	defer func() {
+		c.waiterMu.Lock()
+		c.waiter = nil
+		c.waiterMu.Unlock()
+		close(w.gone)
+	}()
+
+	err := c.send(ctx, prompt, func(seq int64) {
+		c.waiterMu.Lock()
+		w.seq = seq
+		c.waiterMu.Unlock()
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	turn := &Turn{}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.pumped:
+			return nil, fmt.Errorf("claude process ended before result: %w", c.exitErr())
+		case ev := <-w.ch:
+			turn.Events = append(turn.Events, *ev)
+			if onEvent != nil {
+				onEvent(*ev)
+			}
+			if status, ok := ev.AuthFailure(); ok {
+				// The CLI would retry a rejected key for minutes; end the turn
+				// now. The session is unusable until the key is fixed: Close it.
+				return turn, &claudecli.AuthError{Status: status, SessionID: ev.SessionID}
+			}
+			if ev.IsResult() {
+				turn.Text = ev.Result
+				turn.SessionID = ev.SessionID
+				turn.TotalCostUSD = ev.Cost()
+				turn.NumTurns = ev.NumTurns
+				turn.IsError = ev.IsError
+				if turn.Text == "" {
+					turn.Text = assistantTextOf(turn.Events)
+				}
+				return turn, nil
+			}
+		}
+	}
+}
+
+// Close shuts the session down: closes stdin (signalling EOF), waits briefly
+// for graceful exit, then kills the process group. Safe to call multiple times.
+// A non-nil error reports a non-zero exit, with the tail of the CLI's stderr
+// appended so the failure is diagnosable.
+func (c *Client) Close() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	close(c.closing)
+	c.baseCancel()
+	_ = c.stdin.Close()
+
+	select {
+	case <-c.done:
+		// A non-zero exit of the local proxy (ssh dropped, docker exec killed)
+		// can leave the remote claude running; sweep it. Clean exits removed
+		// their own bookkeeping.
+		if c.waitErr != nil {
+			c.terminateRemote()
+		}
+		return c.exitErr()
+	case <-time.After(5 * time.Second):
+		var rw sync.WaitGroup
+		rw.Add(1)
+		go func() { defer rw.Done(); c.terminateRemote() }()
+		c.proc.Stop(2*time.Second, c.done)
+		<-c.done
+		rw.Wait()
+		return c.exitErr()
+	}
+}
+
+// terminateTimeout bounds the best-effort remote cleanup in Close.
+var terminateTimeout = 15 * time.Second
+
+// terminateRemote stops the remote claude via the transport's Terminator, if it
+// has one. Best-effort: bounded by terminateTimeout, errors only logged.
+func (c *Client) terminateRemote() {
+	term, ok := c.cfg.Transport.(transport.Terminator)
+	if !ok || c.runID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), terminateTimeout)
+	defer cancel()
+	if err := term.Terminate(ctx, c.runID); err != nil {
+		c.cfg.Logger.Warn("claude client: remote teardown failed", "run_id", c.runID, "err", err)
+	}
+}
+
+// Wait blocks until the underlying process exits, returning its exit error.
+func (c *Client) Wait() error {
+	<-c.done
+	return c.exitErr()
+}
+
+// exitErr reports how the session ended, attaching the CLI's stderr tail. Bare,
+// cmd.Wait's error is just "exit status 1" — the process's own account of why it
+// died is the whole diagnostic, and it is otherwise discarded.
+func (c *Client) exitErr() error {
+	c.waitOnce.Do(func() {}) // ensure waitErr is settled if readLoop set it
+	if c.waitErr == nil {
+		return nil
+	}
+	if s := c.stderrTail.snippet(); s != "" {
+		return fmt.Errorf("%w: %s", c.waitErr, s)
+	}
+	return c.waitErr
+}
+
+func assistantTextOf(events []claudecli.StreamEvent) string {
+	var s string
+	for i := range events {
+		if events[i].IsSubagent() {
+			continue // a sub-agent's words are not the turn's answer
+		}
+		if t := events[i].AssistantText(); t != "" {
+			if s != "" {
+				s += "\n"
+			}
+			s += t
+		}
+	}
+	return s
+}

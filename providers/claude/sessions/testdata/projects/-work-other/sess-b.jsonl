@@ -1,0 +1,6 @@
+{"type": "ai-title", "aiTitle": "AI name", "sessionId": "s"}
+{"type": "custom-title", "customTitle": "Custom name", "sessionId": "s"}
+{"type": "user", "timestamp": "2026-11-01T11:00:00Z", "cwd": "/work/other", "gitBranch": "dev", "isSidechain": false, "sessionId": "s", "message": {"role": "user", "content": "Run the long thing"}}
+{"type": "assistant", "timestamp": "2026-11-01T11:00:05Z", "cwd": "/work/other", "gitBranch": "dev", "isSidechain": false, "sessionId": "s", "message": {"role": "assistant", "content": [{"type": "text", "text": "Running"}, {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "sleep 30"}}]}}
+{"type": "user", "timestamp": "not a time", "cwd": "/work/other", "message": {"content": "bad ts"}}
+{"type":"assistant","timest
