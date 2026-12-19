@@ -117,9 +117,7 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	steer := c.busy.Load()
 	c.sent++
 	seq := c.sent
-	if c.kept {
-		c.keptSteer = append(c.keptSteer, steer)
-	}
+
 	c.interrupted = false
 	c.busy.Store(true)
 	c.turnMu.Unlock()
@@ -142,9 +140,7 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 		}
 		c.turnMu.Lock()
 		c.sent--
-		if c.kept {
-			c.keptSteer = c.keptSteer[:len(c.keptSteer)-1]
-		}
+
 		if c.echoing {
 			c.busy.Store(c.open || c.taken < c.sent)
 		} else {

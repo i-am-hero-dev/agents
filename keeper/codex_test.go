@@ -51,7 +51,7 @@ func TestOldIDsNeverRunTwice(t *testing.T) {
 	recs, _ := ReadJournal(dir)
 	n := 0
 	for _, r := range recs {
-		if r.ID == "blocked" || r.ID == "first" {
+		if (r.ID == "blocked" || r.ID == "first") && r.Kind != KindDone {
 			n++
 		}
 	}

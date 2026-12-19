@@ -232,7 +232,9 @@ func (p *KeeperProcess) next(ctx context.Context) (Line, error) {
 		case keeper.KindPartial:
 			return Line{Seq: r.Seq, Text: []byte(r.Line), Partial: true}, nil
 		case keeper.KindIn:
-			return Line{Seq: r.Seq, Text: []byte(r.Line), In: true}, nil
+			return Line{Seq: r.Seq, Text: []byte(r.Line), In: true, Note: r.Note}, nil
+		case keeper.KindDone:
+			return Line{Seq: r.Seq, Done: true, Ref: r.Ref, Failed: r.Code != ""}, nil
 		case keeper.KindEOF, keeper.KindSignal:
 			return Line{Seq: r.Seq, Meta: true}, nil
 		case keeper.KindExit:
@@ -263,14 +265,18 @@ func (p *KeeperProcess) Stdin() io.WriteCloser { return keeperStdin{p} }
 
 type keeperStdin struct{ p *KeeperProcess }
 
-func (w keeperStdin) Write(b []byte) (int, error) {
+func (w keeperStdin) Write(b []byte) (int, error) { return w.WriteNote(b, "") }
+
+// WriteNote writes like Write and journals note with the line (never sent
+// to the agent).
+func (w keeperStdin) WriteNote(b []byte, note string) (int, error) {
 	line := b
 	if n := len(line); n > 0 && line[n-1] == '\n' {
 		line = line[:n-1]
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if _, _, err := w.p.conn.Write(ctx, w.p.newID(), string(line)); err != nil {
+	if _, _, err := w.p.conn.WriteNote(ctx, w.p.newID(), string(line), note); err != nil {
 		return 0, err
 	}
 	return len(b), nil
@@ -317,7 +323,7 @@ func (p *KeeperProcess) Stdout() io.Reader {
 					_ = p.outW.CloseWithError(err)
 					return
 				}
-				if l.In || l.Meta {
+				if l.In || l.Meta || l.Done {
 					continue
 				}
 				if !l.Partial {

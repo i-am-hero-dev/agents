@@ -251,6 +251,10 @@ func (c *Client) handleControl(line []byte, seq int64, show bool) {
 	}
 
 	data, err := c.dispatchControl(req)
+	note := ""
+	if _, ok := data[timedOutKey]; ok {
+		note = noteTimeout
+	}
 	if isPerm {
 		switch {
 		case errors.Is(err, errWithdrawn):
@@ -276,8 +280,13 @@ func (c *Client) handleControl(line []byte, seq int64, show bool) {
 		c.writeControlError(req.RequestID, err.Error())
 		return
 	}
-	c.writeControlSuccess(req.RequestID, data)
+	delete(data, timedOutKey)
+	c.writeControlSuccessNote(req.RequestID, data, note)
 }
+
+// noteTimeout is journaled with a kept process's timeout deny, so a replay
+// reports the outcome "timeout" as the live event does.
+const noteTimeout = "approval-timeout"
 
 func (c *Client) dispatchControl(req incomingControlRequest) (map[string]any, error) {
 	switch req.Request.Subtype {

@@ -194,12 +194,24 @@ func TestWriteEchoAndJournal(t *testing.T) {
 	if in.Kind != KindIn || in.Seq != seq || in.ID != "c1" || in.Line != "echo:hi" || in.Epoch != 1 {
 		t.Fatalf("in record = %+v", in)
 	}
-	out := next(t, c)
-	if out.Kind != KindOut || out.Seq != seq+1 || out.Line != `{"text":"hi","type":"echo"}` {
+	// The write's outcome and the agent's answer, in either order.
+	var out, done Record
+	for out.Kind == "" || done.Kind == "" {
+		switch r := next(t, c); r.Kind {
+		case KindOut:
+			out = r
+		case KindDone:
+			done = r
+		}
+	}
+	if out.Line != `{"text":"hi","type":"echo"}` || out.Seq <= seq {
 		t.Fatalf("out record = %+v", out)
 	}
+	if done.ID != "c1" || done.Ref != seq || done.Code != "" {
+		t.Fatalf("done record = %+v", done)
+	}
 	recs, err := ReadJournal(dir)
-	if err != nil || len(recs) != 2 || recs[1].Line != out.Line {
+	if err != nil || len(recs) != 3 {
 		t.Fatalf("journal = %+v, %v", recs, err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, fileEpoch))
@@ -302,29 +314,38 @@ func TestReattachAfterCommittedSeq(t *testing.T) {
 	c := attach(t, dir, 0)
 	write(t, c, "b", "burst:20")
 	var all []Record
-	for len(all) < 21 { // the in record + 20 lines
-		all = append(all, next(t, c))
+	outs, dones := 0, 0
+	for outs < 20 || dones < 1 { // the in record, its done record, 20 lines
+		r := next(t, c)
+		all = append(all, r)
+		switch r.Kind {
+		case KindOut:
+			outs++
+		case KindDone:
+			dones++
+		}
 	}
-	for _, committed := range []int64{0, 1, 7, 21} {
+	last := int64(len(all))
+	for _, committed := range []int64{0, 1, 7, last} {
 		c.Close()
 		c = attach(t, dir, committed)
-		if c.Snapshot.LastSeq != 21 {
-			t.Fatalf("last seq %d", c.Snapshot.LastSeq)
+		if c.Snapshot.LastSeq != last {
+			t.Fatalf("last seq %d, want %d", c.Snapshot.LastSeq, last)
 		}
-		for want := committed + 1; want <= 21; want++ {
+		for want := committed + 1; want <= last; want++ {
 			if r := next(t, c); r.Seq != want || r.Line != all[want-1].Line {
 				t.Fatalf("after %d: got seq %d, want %d", committed, r.Seq, want)
 			}
 		}
 	}
 	seq := write(t, c, "e", "echo:live")
-	if seq != 22 {
+	if seq != last+1 {
 		t.Fatalf("live seq %d", seq)
 	}
-	if r := next(t, c); r.Seq != 22 {
+	if r := next(t, c); r.Seq != last+1 {
 		t.Fatalf("live in record seq %d", r.Seq)
 	}
-	if r := next(t, c); r.Seq != 23 || !strings.Contains(r.Line, "live") {
+	if r := nextOut(t, c); r.Seq <= last+1 || !strings.Contains(r.Line, "live") {
 		t.Fatalf("live out %+v", r)
 	}
 }
@@ -337,11 +358,13 @@ func TestOutputWhileDetached(t *testing.T) {
 	c.Close()
 	time.Sleep(200 * time.Millisecond)
 	c2 := attach(t, dir, 1)
+	var prev int64 = 1
 	for i := 1; i <= 50; i++ {
-		r := next(t, c2)
-		if r.Seq != int64(i+1) || r.Line != fmt.Sprintf(`{"i":%d}`, i) {
+		r := nextOut(t, c2)
+		if r.Seq <= prev || r.Line != fmt.Sprintf(`{"i":%d}`, i) {
 			t.Fatalf("record %d = %+v", i, r)
 		}
+		prev = r.Seq
 	}
 }
 
@@ -356,7 +379,7 @@ func TestPendingControlSurvivesDetach(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	c2 := attach(t, dir, 0)
 	p := c2.Snapshot.Pending
-	if len(p) != 1 || p[0].RequestID != "req-1" || p[0].Seq != 2 || !strings.Contains(p[0].Line, "control_request") {
+	if len(p) != 1 || p[0].RequestID != "req-1" || p[0].Seq < 2 || !strings.Contains(p[0].Line, "control_request") {
 		t.Fatalf("pending = %+v", p)
 	}
 	resp := `{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"behavior":"allow"}}}`

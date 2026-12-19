@@ -30,8 +30,11 @@
 // Every line the agent writes to stdout is a Record of kind "out", in order.
 // A last line without a newline is kept as "partial" when the agent exits.
 // Every command a controller sends is journaled ("in", "eof", "signal")
-// before it reaches the agent, with the controller's command id; "exit"
-// closes the journal. Seq numbers are the keeper's own, gapless and never
+// before it reaches the agent, with the controller's command id (an "in"
+// may carry the controller's Note, never sent to the agent), and its outcome
+// after it as a "done" record (Ref = the command's seq, Code empty when it
+// was carried out): a written line is known to have reached the agent only
+// from its "done". "exit" closes the journal. Seq numbers are the keeper's own, gapless and never
 // reused, so a consumer deduplicates by seq.
 //
 // # Protocol v1

@@ -131,17 +131,23 @@ type outgoingControlResponse struct {
 }
 
 func (c *Client) writeControlSuccess(requestID string, data map[string]any) {
+	c.writeControlSuccessNote(requestID, data, "")
+}
+
+// writeControlSuccessNote journals note with the answer when the process is
+// kept (a keeper), so a replay knows what the CLI payload cannot say.
+func (c *Client) writeControlSuccessNote(requestID string, data map[string]any, note string) {
 	if data == nil {
 		data = map[string]any{}
 	}
-	_ = c.writeLine(outgoingControlResponse{
+	_ = c.writeLineNote(outgoingControlResponse{
 		Type: "control_response",
 		Response: map[string]any{
 			"subtype":    "success",
 			"request_id": requestID,
 			"response":   data,
 		},
-	})
+	}, note)
 }
 
 func (c *Client) writeControlError(requestID, msg string) {

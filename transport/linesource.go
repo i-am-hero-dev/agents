@@ -14,6 +14,15 @@ type Line struct {
 	// Meta marks a journal record that is neither output nor a write (a
 	// stdin EOF, a signal): it carries only its seq.
 	Meta bool
+	// Done marks the outcome of a command: Ref is the seq of the command's
+	// line, Failed is set when it was not carried out (a write that did not
+	// reach the agent). A write is known to have reached the agent only
+	// from its Done line.
+	Done   bool
+	Ref    int64
+	Failed bool
+	// Note is the note a controller journaled with a write (In lines).
+	Note string
 }
 
 // LineSource is a Process whose output comes as numbered lines.

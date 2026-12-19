@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -277,9 +278,9 @@ type Client struct {
 	// is read (lineLoop); New waits for it.
 	caughtUp     chan struct{}
 	caughtUpOnce sync.Once
-	catchErr     error  // set before caughtUp closes when the journal could not be read
-	keptSteer    []bool // under turnMu: Steer of each Send not yet seen in the journal
-	kept         bool   // the process is a LineSource: lineLoop publishes the replayable events
+	catchErr     error       // set before caughtUp closes when the journal could not be read
+	lineOut      func(Event) // lineLoop's ordered output (kept processes); read loop only
+	kept         bool        // the process is a LineSource: lineLoop publishes the replayable events
 
 	// The read loop never blocks on a consumer: it appends to q and pump
 	// hands each event to OnEvent and to a waiting Query. An abandoned Query
@@ -566,7 +567,11 @@ func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
 		e := c.account(ev)
 		e.Seq = seq
 		if emit {
-			c.enqueue(e)
+			if c.lineOut != nil {
+				c.lineOut(e) // a kept process: in seq order with held writes
+			} else {
+				c.enqueue(e)
+			}
 		}
 	}
 }
@@ -596,23 +601,39 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 	for _, p := range snap.Pending {
 		pending[p.RequestID] = true
 	}
-	st := &keptState{perms: map[string]PermissionEvent{}, settled: map[string]bool{}}
+	st := &keptState{c: c, perms: map[string]PermissionEvent{}, settled: map[string]bool{}, waitIn: map[int64]waitingIn{}}
+	c.lineOut = st.out
 	type held struct {
 		id   string
 		line []byte
 	}
 	var hold []held
-	caught := false
-	catchUp := func(dispatch bool) {
-		caught = true
-		if dispatch {
-			for _, h := range hold {
-				if !st.settled[h.id] {
-					c.startControlAt(h.line, 0, false)
-				}
+	caught, dispatch := false, false
+	// tryDispatch hands the held requests to the callbacks once the journal
+	// at attach is read, except those an earlier host answered (settled) and
+	// those whose answer is written but its outcome not known yet.
+	tryDispatch := func() {
+		if !dispatch {
+			return
+		}
+		rest := hold[:0]
+		for _, h := range hold {
+			switch {
+			case st.settled[h.id]:
+			case st.answering(h.id):
+				rest = append(rest, h)
+			default:
+				c.startControlAt(h.line, 0, false)
 			}
 		}
-		hold = nil
+		hold = rest
+	}
+	catchUp := func(d bool) {
+		caught, dispatch = true, d
+		if !d {
+			hold = nil
+		}
+		tryDispatch()
 		c.caughtUpOnce.Do(func() { close(c.caughtUp) })
 	}
 	if snap.LastSeq == 0 {
@@ -641,7 +662,20 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 		switch {
 		case l.Partial, l.Meta:
 		case l.In:
-			c.inLine(l.Text, l.Seq, replayed, emit, st)
+			// Applied when its outcome says it reached the agent.
+			st.waitIn[l.Seq] = waitingIn{line: l.Text, note: l.Note, replayed: replayed, respID: responseID(l.Text)}
+		case l.Done:
+			if w, ok := st.waitIn[l.Ref]; ok {
+				delete(st.waitIn, l.Ref)
+				switch {
+				case !l.Failed:
+					c.inLine(w.line, l.Ref, w.replayed, l.Ref > c.cfg.Committed, w.note, st)
+				case !w.replayed && isUserLine(w.line):
+					c.unsend() // this host counted it at Send; it never reached the agent
+				}
+				st.flush()
+				tryDispatch()
+			}
 		default:
 			var p struct {
 				Type      string `json:"type"`
@@ -655,7 +689,7 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 				if pe, ok := permissionEventOf(req); ok {
 					st.perms[req.RequestID] = pe
 					if emit {
-						c.enqueue(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq})
+						st.out(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq})
 					}
 				}
 				switch {
@@ -678,10 +712,86 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 	c.ended()
 }
 
-// keptState is what lineLoop knows of a kept process's permission requests.
+// keptState is what lineLoop knows of a kept process: its permission
+// requests, and the writes whose outcome it waits for. While a write waits,
+// the events after it wait too (buf), so they go out in seq order once the
+// write is known to have reached the agent (or dropped if it did not).
 type keptState struct {
+	c       *Client
 	perms   map[string]PermissionEvent // can_use_tool requests by id
 	settled map[string]bool            // answered or withdrawn
+	waitIn  map[int64]waitingIn        // writes by seq, outcome not read yet
+	buf     []Event
+}
+
+type waitingIn struct {
+	line     []byte
+	note     string
+	replayed bool
+	respID   string // the request a control_response answers
+}
+
+func (st *keptState) out(e Event) {
+	if len(st.waitIn) > 0 {
+		st.buf = append(st.buf, e)
+		return
+	}
+	st.c.enqueue(e)
+}
+
+func (st *keptState) flush() {
+	if len(st.waitIn) > 0 {
+		return
+	}
+	sort.SliceStable(st.buf, func(i, j int) bool { return st.buf[i].Seq < st.buf[j].Seq })
+	for _, e := range st.buf {
+		st.c.enqueue(e)
+	}
+	st.buf = nil
+}
+
+// answering: an answer to request id is written, its outcome not known.
+func (st *keptState) answering(id string) bool {
+	for _, w := range st.waitIn {
+		if w.respID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func isUserLine(line []byte) bool {
+	var p struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(line, &p) == nil && p.Type == "user"
+}
+
+// unsend takes back a message Send counted that did not reach the agent.
+func (c *Client) unsend() {
+	c.turnMu.Lock()
+	defer c.turnMu.Unlock()
+	if c.sent > c.taken {
+		c.sent--
+		if c.announced > c.sent {
+			c.announced = c.sent
+		}
+	}
+	c.busy.Store(c.open || c.ownTurnDue || (c.echoing && c.taken < c.sent))
+}
+
+// responseID is the request id a control_response line answers.
+func responseID(line []byte) string {
+	var p struct {
+		Type     string `json:"type"`
+		Response struct {
+			RequestID string `json:"request_id"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(line, &p) != nil || p.Type != "control_response" {
+		return ""
+	}
+	return p.Response.RequestID
 }
 
 // settle emits EventPermissionDone once per request.
@@ -695,14 +805,14 @@ func (c *Client) settle(st *keptState, id string, outcome PermissionEvent, seq i
 		return
 	}
 	pe.Outcome, pe.Message = outcome.Outcome, outcome.Message
-	c.enqueue(Event{Kind: EventPermissionDone, Permission: &pe, Seq: seq})
+	st.out(Event{Kind: EventPermissionDone, Permission: &pe, Seq: seq})
 }
 
 // inLine handles a line written to a kept agent, by this host (live) or an
 // earlier one (replayed): a user message is EventSent, and counted as sent
 // when an earlier host sent it; a control_response settles its request; an
 // earlier host's interrupt is noted.
-func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, st *keptState) {
+func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string, st *keptState) {
 	var p struct {
 		Type    string `json:"type"`
 		Request struct {
@@ -728,6 +838,9 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, st *keptSta
 			out.Outcome, _ = p.Response.Response["behavior"].(string)
 			out.Message, _ = p.Response.Response["message"].(string)
 		}
+		if note == noteTimeout {
+			out.Outcome = "timeout"
+		}
 		c.settle(st, p.Response.RequestID, out, seq, emit)
 	case "control_request":
 		if replayed && p.Request.Subtype == "interrupt" {
@@ -743,12 +856,12 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, st *keptSta
 			c.announced = c.sent
 			c.interrupted = false
 			c.busy.Store(true)
-		} else if len(c.keptSteer) > 0 {
-			steer, c.keptSteer = c.keptSteer[0], c.keptSteer[1:] // as it was at Send
+		} else {
+			steer = c.open // a turn ran when the agent took it
 		}
 		c.turnMu.Unlock()
 		if emit {
-			c.enqueue(Event{Kind: EventSent, Text: contentText(p.Message.Content), Steer: steer, Seq: seq})
+			st.out(Event{Kind: EventSent, Text: contentText(p.Message.Content), Steer: steer, Seq: seq})
 		}
 	}
 }
@@ -959,7 +1072,11 @@ type userMessageBody struct {
 	Content any    `json:"content"` // a string, or []inputBlock
 }
 
-func (c *Client) writeLine(v any) error {
+func (c *Client) writeLine(v any) error { return c.writeLineNote(v, "") }
+
+// writeLineNote writes v, with note journaled beside it when stdin is a
+// keeper's (a note is never sent to the agent).
+func (c *Client) writeLineNote(v any, note string) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
@@ -967,7 +1084,14 @@ func (c *Client) writeLine(v any) error {
 	b = append(b, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if _, err := c.stdin.Write(b); err != nil {
+	if nw, ok := c.stdin.(interface {
+		WriteNote([]byte, string) (int, error)
+	}); ok && note != "" {
+		_, err = nw.WriteNote(b, note)
+	} else {
+		_, err = c.stdin.Write(b)
+	}
+	if err != nil {
 		return fmt.Errorf("write stdin: %w", err)
 	}
 	return nil

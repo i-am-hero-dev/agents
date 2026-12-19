@@ -17,6 +17,11 @@ const (
 	KindEOF     = "eof"     // a controller closed the agent's stdin
 	KindSignal  = "signal"  // a controller signalled the agent
 	KindExit    = "exit"    // the agent ended; nothing follows
+	// KindDone is the outcome of a command (in, eof, signal): Ref is the
+	// command's record seq, Code "" when it was carried out (a write: the
+	// agent's stdin took it), else CodeFailed/CodeExited with Msg. A write
+	// is only known to have reached the agent from its done record.
+	KindDone = "done"
 )
 
 // Record is one journal entry.
@@ -34,6 +39,13 @@ type Record struct {
 	Sig string `json:"sig,omitempty"`
 	// Exit is set on the exit record.
 	Exit *Exit `json:"exit,omitempty"`
+	// Ref, Code and Msg are set on a done record.
+	Ref  int64  `json:"ref,omitempty"`
+	Code string `json:"code,omitempty"`
+	Msg  string `json:"msg,omitempty"`
+	// Note is the controller's note on a write (journaled, never sent to
+	// the agent), e.g. why it wrote it.
+	Note string `json:"note,omitempty"`
 }
 
 // Exit is how the agent ended (exit.json and the exit record).
@@ -80,6 +92,7 @@ type request struct {
 	ID    string `json:"id,omitempty"`
 	Line  string `json:"line,omitempty"`
 	Sig   string `json:"sig,omitempty"`
+	Note  string `json:"note,omitempty"`
 }
 
 // message is a keeper → controller line.

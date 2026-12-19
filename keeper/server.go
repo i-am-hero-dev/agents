@@ -84,6 +84,7 @@ const maxAttachLine = 64 << 10
 // outcome is what became of one command id. done is closed once it is
 // settled; code is "" when it was carried out.
 type outcome struct {
+	id        string
 	seq       int64
 	done      chan struct{}
 	code, msg string
@@ -389,6 +390,14 @@ func (k *keeper) settleLocked(o *outcome, code, msg string) {
 	}
 	o.code, o.msg = code, msg
 	close(o.done)
+	// The outcome is journaled too: a controller replaying the journal
+	// learns from it whether a write reached the agent. Past the quota it is
+	// not (the agent is being ended then anyway).
+	if o.id != "" && k.j != nil {
+		if rec, err := k.j.append(Record{Kind: KindDone, Time: time.Now().UTC(), ID: o.id, Ref: o.seq, Code: code, Msg: msg}); err == nil {
+			k.forwardLocked(&rec)
+		}
+	}
 }
 
 // finish writes exit.json, then the exit record. It reports a failure of
@@ -619,7 +628,7 @@ func (k *keeper) command(ctl *ctlConn, r request) (m message, o *outcome, dup bo
 	var rec Record
 	switch r.Op {
 	case "write":
-		rec = Record{Kind: KindIn, Line: r.Line}
+		rec = Record{Kind: KindIn, Line: r.Line, Note: r.Note}
 	case "eof":
 		rec = Record{Kind: KindEOF}
 	case "signal":
@@ -648,7 +657,7 @@ func (k *keeper) command(ctl *ctlConn, r request) (m message, o *outcome, dup bo
 	if err != nil {
 		return message{T: "err", ID: r.ID, Code: CodeExited, Msg: err.Error()}, nil, false
 	}
-	o = &outcome{seq: rec.Seq, done: make(chan struct{})}
+	o = &outcome{id: r.ID, seq: rec.Seq, done: make(chan struct{})}
 	k.remember(r.ID, o)
 	k.forwardLocked(&rec)
 	if rec.Kind == KindSignal {

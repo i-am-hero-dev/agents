@@ -19,14 +19,15 @@ import (
 // fakeKept is a kept process from a script: the journal lines at attach,
 // then live lines pushed by the test.
 type fakeKept struct {
-	seq   int64 // last journal seq; a write is journaled (echoed as an In line) like the keeper does
-	fail  error // NextLine's error once the journal lines are read
-	snap  keeper.Snapshot
-	lines chan transport.Line
-	mu    sync.Mutex
-	in    []string
-	done  chan struct{}
-	once  sync.Once
+	seq        int64 // last journal seq; a write is journaled (echoed as an In line) like the keeper does
+	fail       error // NextLine's error once the journal lines are read
+	failWrites bool  // a write is journaled, then its done record says it failed
+	snap       keeper.Snapshot
+	lines      chan transport.Line
+	mu         sync.Mutex
+	in         []string
+	done       chan struct{}
+	once       sync.Once
 }
 
 func newFakeKept(snap keeper.Snapshot, journal []transport.Line) *fakeKept {
@@ -79,10 +80,14 @@ func (w fakeIn) Write(b []byte) (int, error) {
 	w.f.in = append(w.f.in, line)
 	w.f.seq++
 	w.f.lines <- in(w.f.seq, line)
+	w.f.seq++
+	w.f.lines <- transport.Line{Seq: w.f.seq, Done: true, Ref: w.f.seq - 1, Failed: w.f.failWrites}
 	w.f.mu.Unlock()
 	return len(b), nil
 }
 func (w fakeIn) Close() error { w.f.once.Do(func() { close(w.f.done) }); return nil }
+
+func done(seq, ref int64) transport.Line { return transport.Line{Seq: seq, Done: true, Ref: ref} }
 
 func out(seq int64, s string) transport.Line { return transport.Line{Seq: seq, Text: []byte(s)} }
 func in(seq int64, s string) transport.Line {
@@ -104,16 +109,18 @@ func TestReattachReplayBoundary(t *testing.T) {
 	echo := `{"type":"user","isReplay":true,"message":{"role":"user","content":"hi"}}`
 	journal := []transport.Line{
 		in(1, user),
-		out(2, echo),
-		out(3, `{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}`),
-		out(4, askA),
-		in(5, answer),
-		out(6, askB),
-		out(7, `{"type":"system","subtype":"status"}`),
+		done(2, 1),
+		out(3, echo),
+		out(4, `{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}`),
+		out(5, askA),
+		in(6, answer),
+		done(7, 6),
+		out(8, askB),
+		out(9, `{"type":"system","subtype":"status"}`),
 	}
 	f := newFakeKept(keeper.Snapshot{
-		Running: true, LastSeq: 7,
-		Pending: []keeper.Pending{{RequestID: "A", Seq: 4}, {RequestID: "B", Seq: 6}},
+		Running: true, LastSeq: 9,
+		Pending: []keeper.Pending{{RequestID: "A", Seq: 5}, {RequestID: "B", Seq: 8}},
 	}, journal)
 
 	var asked []string
@@ -124,7 +131,7 @@ func TestReattachReplayBoundary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c, err := New(ctx, Config{
-		Process: f, Committed: 3,
+		Process: f, Committed: 4,
 		CanUseTool: func(_ context.Context, _ string, _ json.RawMessage, p PermissionContext) (PermissionResult, error) {
 			amu.Lock()
 			asked = append(asked, "x")
@@ -166,17 +173,17 @@ func TestReattachReplayBoundary(t *testing.T) {
 	defer emu.Unlock()
 	var seqs []int64
 	for _, e := range evs {
-		if e.Seq != 0 && e.Seq <= 3 {
+		if e.Seq != 0 && e.Seq <= 4 {
 			t.Fatalf("event %d is at or before Committed: %+v", e.Seq, e.Kind)
 		}
 		if e.Seq != 0 {
 			seqs = append(seqs, e.Seq)
 		}
 	}
-	// 4: A asked, 5: A answered by the earlier host, 6: B asked, 7: the
-	// status line, 8: B answered by this host (its write, journaled), 9: the
-	// result.
-	want := []int64{4, 5, 6, 7, 8, 9}
+	// 5: A asked, 6: A answered by the earlier host (its write, done at 7),
+	// 8: B asked, 9: the status line, 10: B answered by this host (done at
+	// 11), 12: the result.
+	want := []int64{5, 6, 8, 9, 10, 12}
 	if len(seqs) != len(want) {
 		t.Fatalf("event seqs %v, want %v", seqs, want)
 	}
@@ -190,11 +197,12 @@ func TestReattachReplayBoundary(t *testing.T) {
 // The record at LastSeq may be one that is not a line (an EOF, a signal):
 // New still returns, and the live lines after it go out.
 func TestReattachLastSeqNotALine(t *testing.T) {
-	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 3, Pending: []keeper.Pending{{RequestID: "B", Seq: 2}}},
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 4, Pending: []keeper.Pending{{RequestID: "B", Seq: 3}}},
 		[]transport.Line{
 			in(1, `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}`),
-			out(2, askB),
-			{Seq: 3, Meta: true},
+			done(2, 1),
+			out(3, askB),
+			{Seq: 4, Meta: true},
 		})
 	var n atomic.Int32
 	var mu sync.Mutex
@@ -346,5 +354,96 @@ func TestReattachControlIDsDoNotCollide(t *testing.T) {
 	w := f.written()
 	if len(w) != 1 || strings.Contains(w[0], `"req-1"`) || !strings.Contains(w[0], `"req-8589934593"`) {
 		t.Fatalf("written %q", w)
+	}
+}
+
+// A write that did not reach the agent is no event and no state: Send
+// returns (the keeper took the command), nothing is announced, nothing
+// panics, and the next message is counted normally.
+func TestKeptFailedWriteIsNotSent(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true}, nil)
+	f.failWrites = true
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	if err := c.Send(ctx, "lost"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for c.Busy() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.Busy() {
+		t.Fatal("a message that never reached the agent keeps the client busy")
+	}
+	f.mu.Lock()
+	f.failWrites = false
+	f.mu.Unlock()
+	if err := c.Send(ctx, "kept"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evs) != 1 || evs[0].Kind != EventSent || evs[0].Text != "kept" || evs[0].Seq != 3 {
+		t.Fatalf("events %+v", evs)
+	}
+}
+
+// An earlier host's answer whose write failed does not settle the request:
+// it is asked again after re-attach.
+func TestReattachFailedAnswerIsAskedAgain(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 3, Pending: []keeper.Pending{{RequestID: "A", Seq: 1}}},
+		[]transport.Line{
+			out(1, askA),
+			in(2, answer),
+			{Seq: 3, Done: true, Ref: 2, Failed: true},
+		})
+	var n atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, CanUseTool: func(context.Context, string, json.RawMessage, PermissionContext) (PermissionResult, error) {
+		n.Add(1)
+		return Allow(), nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	deadline := time.Now().Add(2 * time.Second)
+	for n.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n.Load() != 1 {
+		t.Fatalf("asked %d times", n.Load())
+	}
+}
+
+// An approval that timed out is "timeout" on replay too (the note journaled
+// with the answer), not "deny".
+func TestReattachTimeoutOutcome(t *testing.T) {
+	ans := transport.Line{Seq: 2, In: true, Note: noteTimeout,
+		Text: []byte(`{"type":"control_response","response":{"subtype":"success","request_id":"A","response":{"behavior":"deny","message":"no answer"}}}`)}
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 3}, []transport.Line{out(1, askA), ans, done(3, 2)})
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evs) != 2 || evs[1].Kind != EventPermissionDone || evs[1].Permission.Outcome != "timeout" {
+		t.Fatalf("events %+v", evs)
 	}
 }

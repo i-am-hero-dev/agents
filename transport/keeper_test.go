@@ -113,9 +113,21 @@ func TestKeeperLinesDetachReattach(t *testing.T) {
 	if err != nil || !in.In || string(in.Text) != "one" || in.Seq != 1 {
 		t.Fatalf("in line %+v %v", in, err)
 	}
-	out, err := p.NextLine(ctx)
-	if err != nil || out.In || string(out.Text) != "got:one" || out.Seq != 2 {
-		t.Fatalf("out line %+v %v", out, err)
+	// The write's outcome and the agent's answer, in either order.
+	var out, done Line
+	for out.Seq == 0 || done.Seq == 0 {
+		l, err := p.NextLine(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Done {
+			done = l
+		} else {
+			out = l
+		}
+	}
+	if out.In || string(out.Text) != "got:one" || done.Ref != 1 || done.Failed {
+		t.Fatalf("out %+v done %+v", out, done)
 	}
 	if p.Stdout() != nil {
 		t.Fatal("Stdout while NextLine is in use")
@@ -130,11 +142,11 @@ func TestKeeperLinesDetachReattach(t *testing.T) {
 		t.Fatalf("next after detach: %v", err)
 	}
 
-	p2, err := Reattach(ctx, k.Dir, 2)
+	p2, err := Reattach(ctx, k.Dir, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p2.Epoch() != 2 || p2.Snapshot().LastSeq != 2 {
+	if p2.Epoch() != 2 || p2.Snapshot().LastSeq != 3 {
 		t.Fatalf("reattach: epoch %d snap %+v", p2.Epoch(), p2.Snapshot())
 	}
 	if err := p2.Interrupt(ctx); err != nil {
@@ -242,7 +254,11 @@ func TestKeeperStartRefusesDirInUse(t *testing.T) {
 	if _, err := p.Stdin().Write([]byte("still mine\n")); err != nil {
 		t.Fatalf("the first controller was fenced: %v", err)
 	}
-	if l, err := p.NextLine(ctx); err != nil || string(l.Text) != "still mine" {
+	l, err := p.NextLine(ctx)
+	for err == nil && (l.In || l.Done) {
+		l, err = p.NextLine(ctx)
+	}
+	if err != nil || string(l.Text) != "got:still mine" {
 		t.Fatalf("%+v %v", l, err)
 	}
 }

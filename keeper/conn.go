@@ -215,6 +215,12 @@ func (k *Conn) Write(ctx context.Context, id, line string) (seq int64, dup bool,
 	return k.do(ctx, request{Op: "write", ID: id, Line: line})
 }
 
+// WriteNote is Write with a note journaled on the record (never sent to
+// the agent).
+func (k *Conn) WriteNote(ctx context.Context, id, line, note string) (int64, bool, error) {
+	return k.do(ctx, request{Op: "write", ID: id, Line: line, Note: note})
+}
+
 // EOF closes the agent's stdin.
 func (k *Conn) EOF(ctx context.Context, id string) (int64, bool, error) {
 	return k.do(ctx, request{Op: "eof", ID: id})
