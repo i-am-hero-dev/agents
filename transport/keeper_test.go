@@ -1,0 +1,230 @@
+package transport
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/keeper"
+)
+
+// The test binary is also the keeper (TRANSPORT_TEST_KEEPER=1).
+func TestMain(m *testing.M) {
+	if os.Getenv("TRANSPORT_TEST_KEEPER") == "1" {
+		os.Exit(keeper.Main(os.Args[1:], os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+// shAgent runs a shell script as the agent.
+type shAgent struct{ script string }
+
+func (s shAgent) Command(ctx context.Context, args []string, opt CommandOpts) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "sh", "-c", s.script)
+	cmd.Dir = opt.WorkDir
+	return cmd
+}
+
+// echoScript answers each line with "got:<line>"; "exit N" exits with N.
+const echoScript = `while IFS= read -r l; do case "$l" in exit*) exit ${l#exit } ;; esac; echo "got:$l"; done`
+
+func kept(t *testing.T, script string) Keeper {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.MkdirTemp("/tmp", "kt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	dir := filepath.Join(base, "k")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if c, err := keeper.Attach(ctx, dir, 0); err == nil {
+			_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
+			c.Close()
+		}
+	})
+	return Keeper{
+		Inner: shAgent{script}, KeeperArgv: []string{exe}, Env: []string{"TRANSPORT_TEST_KEEPER=1"},
+		Dir: dir, Linger: 100 * time.Millisecond,
+	}
+}
+
+func startKept(t *testing.T, k Keeper) *KeeperProcess {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := k.Start(ctx, nil, CommandOpts{WorkDir: t.TempDir()}, Stdio{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.(*KeeperProcess)
+}
+
+func TestKeeperStdoutPipe(t *testing.T) {
+	p := startKept(t, kept(t, echoScript))
+	if p.Dir() == "" || p.Epoch() != 1 || !p.Snapshot().Running || p.State() != nil {
+		t.Fatalf("process: dir %q epoch %d snap %+v", p.Dir(), p.Epoch(), p.Snapshot())
+	}
+	if _, err := p.Stdin().Write([]byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+	out := bufio.NewReader(p.Stdout())
+	if line, err := out.ReadString('\n'); err != nil || line != "got:hello\n" {
+		t.Fatalf("stdout %q %v", line, err)
+	}
+	if _, err := p.NextLine(context.Background()); err == nil {
+		t.Fatal("NextLine while Stdout is in use")
+	}
+	if err := p.Stdin().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rest, err := io.ReadAll(out); err != nil || len(rest) != 0 {
+		t.Fatalf("after eof: %q %v", rest, err)
+	}
+	if err := p.Wait(); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if err := p.Stdin().Close(); err != nil {
+		t.Fatalf("eof after exit: %v", err)
+	}
+}
+
+func TestKeeperLinesDetachReattach(t *testing.T) {
+	k := kept(t, echoScript)
+	p := startKept(t, k)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := p.Stdin().Write([]byte("one\n")); err != nil {
+		t.Fatal(err)
+	}
+	in, err := p.NextLine(ctx)
+	if err != nil || !in.In || string(in.Text) != "one" || in.Seq != 1 {
+		t.Fatalf("in line %+v %v", in, err)
+	}
+	out, err := p.NextLine(ctx)
+	if err != nil || out.In || string(out.Text) != "got:one" || out.Seq != 2 {
+		t.Fatalf("out line %+v %v", out, err)
+	}
+	if p.Stdout() != nil {
+		t.Fatal("Stdout while NextLine is in use")
+	}
+	if err := p.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wait(); !errors.Is(err, ErrDetached) {
+		t.Fatalf("wait after detach: %v", err)
+	}
+	if _, err := p.NextLine(ctx); !errors.Is(err, ErrDetached) {
+		t.Fatalf("next after detach: %v", err)
+	}
+
+	p2, err := Reattach(ctx, k.Dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Epoch() != 2 || p2.Snapshot().LastSeq != 2 {
+		t.Fatalf("reattach: epoch %d snap %+v", p2.Epoch(), p2.Snapshot())
+	}
+	if err := p2.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// sh exits on SIGINT while reading.
+	for {
+		_, err := p2.NextLine(ctx)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ee *KeeperExitError
+	if err := p2.Wait(); !errors.As(err, &ee) || ee.ExitCode() == 0 || ee.Error() == "" {
+		t.Fatalf("wait after interrupt: %v", err)
+	}
+}
+
+func TestKeeperExitCodeAndPartial(t *testing.T) {
+	p := startKept(t, kept(t, `printf 'no newline'; exit 3`))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	l, err := p.NextLine(ctx)
+	if err != nil || !l.Partial || string(l.Text) != "no newline" {
+		t.Fatalf("partial %+v %v", l, err)
+	}
+	if _, err := p.NextLine(ctx); err != io.EOF {
+		t.Fatalf("after exit: %v", err)
+	}
+	var ee *KeeperExitError
+	if err := p.Wait(); !errors.As(err, &ee) || ee.ExitCode() != 3 || !strings.Contains(ee.Error(), "3") {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestKeeperStopKillsStubbornAgent(t *testing.T) {
+	p := startKept(t, kept(t, `trap '' TERM; echo up; while :; do sleep 0.05; done`))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := p.NextLine(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			if _, err := p.NextLine(ctx); err != nil {
+				return
+			}
+		}
+	}()
+	p.Stop(200*time.Millisecond, make(chan struct{}))
+	var ee *KeeperExitError
+	if err := p.Wait(); !errors.As(err, &ee) || ee.Exit.Signal != "killed" || !strings.Contains(ee.Error(), "killed") {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestKeeperStartRefusals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := (Keeper{}).Start(ctx, nil, CommandOpts{}, Stdio{}); err == nil {
+		t.Fatal("no argv accepted")
+	}
+	k := kept(t, echoScript)
+	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{Stdin: strings.NewReader("")}); err == nil {
+		t.Fatal("own stdin accepted")
+	}
+	k.Inner = DockerSandbox{}
+	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{}); err == nil {
+		t.Fatal("a Starter accepted")
+	}
+	k = kept(t, echoScript)
+	k.KeeperArgv = []string{"false"} // exits before it listens
+	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{}); err == nil || !strings.Contains(err.Error(), "before it was ready") {
+		t.Fatalf("dead keeper: %v", err)
+	}
+	k = kept(t, echoScript)
+	k.KeeperArgv, k.StartTimeout = []string{"sleep", "5"}, 100*time.Millisecond
+	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{}); err == nil {
+		t.Fatal("a keeper that never listens")
+	}
+	if _, err := Reattach(ctx, t.TempDir(), 0); err == nil {
+		t.Fatal("reattach to nothing")
+	}
+	if c := (Keeper{}).Capabilities("/x"); c != CapabilitiesOf(nil, "/x") {
+		t.Fatalf("capabilities %+v", c)
+	}
+	if cmd := (Keeper{}).Command(ctx, nil, CommandOpts{}); cmd == nil {
+		t.Fatal("no command")
+	}
+}

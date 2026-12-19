@@ -34,6 +34,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ import (
 	"time"
 
 	"github.com/i-am-hero-dev/agents/internal/cliout"
+	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/transport"
 )
@@ -172,6 +174,18 @@ type Config struct {
 	// client, which also feeds Query: keep it quick (copy and return).
 	OnEvent func(Event)
 
+	// Process, when set, is an agent that already runs (transport.Reattach
+	// to a keeper): New neither starts nor initializes it. It must be a
+	// transport.LineSource. Its output is read from the journal's start;
+	// lines up to Committed (a seq the caller already handled) update the
+	// session's state but produce no events. A control request the CLI
+	// asked before the attach is handed to CanUseTool/OnAskUser/hooks only
+	// if the keeper's snapshot still lists it as pending. The other Config
+	// fields must match the ones the process was started with (hooks are
+	// registered under the same ids).
+	Process   transport.Process
+	Committed int64
+
 	Logger *slog.Logger
 }
 
@@ -259,6 +273,12 @@ type Client struct {
 	closing  chan struct{} // closed when Close starts; the pump then drops events
 	closed   atomic.Bool
 
+	// caughtUp closes once a kept process's journal, as it was at attach,
+	// is read (lineLoop); New waits for it.
+	caughtUp     chan struct{}
+	caughtUpOnce sync.Once
+	replayBuf    *[]Event // only the read loop touches it
+
 	// The read loop never blocks on a consumer: it appends to q and pump
 	// hands each event to OnEvent and to a waiting Query. An abandoned Query
 	// therefore cannot stall stdout, and the process can always be reaped.
@@ -307,15 +327,31 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		stderr = io.MultiWriter(stderrTail, os.Stderr)
 	}
 
-	proc, err := transport.Start(ctx, cfg.Transport, args, transport.CommandOpts{
-		WorkDir: cfg.WorkDir,
-		Env:     env,
-		RunID:   runID,
-	}, transport.Stdio{Stderr: stderr})
-	if err != nil {
-		return nil, fmt.Errorf("start claude: %w", err)
+	proc := cfg.Process
+	if proc != nil {
+		if _, ok := proc.(transport.LineSource); !ok {
+			return nil, fmt.Errorf("client: Process %T is not a transport.LineSource", proc)
+		}
+		if a, ok := proc.(interface{ After() int64 }); ok && a.After() != 0 {
+			return nil, fmt.Errorf("client: Process must replay the journal from the start (Reattach after 0, not %d)", a.After())
+		}
+		runID = ""
+	} else {
+		var err error
+		proc, err = transport.Start(ctx, cfg.Transport, args, transport.CommandOpts{
+			WorkDir: cfg.WorkDir,
+			Env:     env,
+			RunID:   runID,
+		}, transport.Stdio{Stderr: stderr})
+		if err != nil {
+			return nil, fmt.Errorf("start claude: %w", err)
+		}
 	}
-	stdin, stdout := proc.Stdin(), proc.Stdout()
+	stdin := proc.Stdin()
+	var stdout io.Reader
+	if _, ok := proc.(transport.LineSource); !ok {
+		stdout = proc.Stdout() // a LineSource is read line by line instead
+	}
 
 	c := &Client{
 		cfg:           cfg,
@@ -328,6 +364,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		hookCallbacks: make(map[string]HookCallback),
 		done:          make(chan struct{}),
 		closing:       make(chan struct{}),
+		caughtUp:      make(chan struct{}),
 	}
 	c.qcond = sync.NewCond(&c.qmu)
 	c.turnCond = sync.NewCond(&c.turnMu)
@@ -337,7 +374,33 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	go c.pump()
-	go c.readLoop(stdout)
+	if e, ok := proc.(interface{ Epoch() int64 }); ok && e.Epoch() > 1 {
+		// Control request ids of this controller never meet those of an
+		// earlier one in the replay.
+		c.reqCounter.Store(e.Epoch() << 32)
+	}
+	if cfg.Process != nil {
+		// The CLI was initialized by the process's first controller; only
+		// the hook callbacks are registered again, under the same ids,
+		// before a replayed request can reach them.
+		_ = c.buildHooksConfig()
+	}
+	if ls, ok := proc.(transport.LineSource); ok {
+		go c.lineLoop(ls) // a keeper: lines carry their journal seq
+	} else {
+		go c.readLoop(stdout)
+	}
+	if cfg.Process != nil {
+		// A Send before the replay is read would be numbered against a
+		// state not rebuilt yet.
+		select {
+		case <-c.caughtUp:
+		case <-ctx.Done():
+			_ = c.Detach()
+			return nil, fmt.Errorf("client: reading the kept process's journal: %w", ctx.Err())
+		}
+		return c, nil
+	}
 
 	// When permission/hook callbacks, inline agents, or a skills allowlist are
 	// configured, the CLI must learn about them via the initialize handshake
@@ -458,34 +521,217 @@ func (c *Client) readLoop(stdout io.Reader) {
 		line := scanner.Bytes()
 		cp := make([]byte, len(line))
 		copy(cp, line)
+		c.handleLine(cp, 0, true, true)
+	}
+	c.ended()
+}
 
-		// Lightweight type probe before full parsing.
-		var probe struct {
-			Type string `json:"type"`
-		}
-		_ = json.Unmarshal(cp, &probe)
+// handleLine handles one line the CLI wrote. emit=false updates the state
+// only (a replayed line the caller already handled); control=false does not
+// hand a control request to the callbacks (one already settled).
+func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
+	// Lightweight type probe before full parsing.
+	var probe struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(cp, &probe)
 
-		if probe.Type == "control_response" {
-			c.routeControlResponse(cp)
-			continue
+	switch probe.Type {
+	case "control_response":
+		c.routeControlResponse(cp)
+		return
+	case "control_cancel_request":
+		c.handleControlCancel(cp)
+		return
+	case "control_request":
+		// CLI is asking us to decide something (permission/hook). Handle
+		// off the read loop so a slow callback doesn't stall stdout.
+		if control {
+			c.startControlAt(cp, seq, emit)
 		}
-		if probe.Type == "control_cancel_request" {
-			c.handleControlCancel(cp)
-			continue
+		return
+	}
+	if ev := claudecli.ParseStreamLine(cp); ev != nil {
+		if c.cfg.onRead != nil && emit {
+			c.cfg.onRead(ev)
 		}
-		if probe.Type == "control_request" {
-			// CLI is asking us to decide something (permission/hook). Handle
-			// off the read loop so a slow callback doesn't stall stdout.
-			c.startControl(cp)
-			continue
-		}
-		if ev := claudecli.ParseStreamLine(cp); ev != nil {
-			if c.cfg.onRead != nil {
-				c.cfg.onRead(ev)
-			}
-			c.enqueue(c.account(ev))
+		e := c.account(ev)
+		e.Seq = seq
+		if emit {
+			c.emitLine(e)
 		}
 	}
+}
+
+// lineLoop reads a kept process (a LineSource): the journal from its
+// start, then live lines. Until it has read the journal as it was at attach
+// (snapshot LastSeq) the state is rebuilt and nothing is dispatched; then the
+// control requests still pending, and not answered by a write of an earlier
+// host already in the journal, go to the callbacks, and caughtUp closes.
+func (c *Client) lineLoop(ls transport.LineSource) {
+	var snap keeper.Snapshot
+	if s, ok := ls.(interface{ Snapshot() keeper.Snapshot }); ok {
+		snap = s.Snapshot()
+	}
+	pending := map[string]bool{}
+	for _, p := range snap.Pending {
+		pending[p.RequestID] = true
+	}
+	answered := map[string]bool{}
+	type held struct {
+		line []byte
+		seq  int64
+	}
+	var hold []held
+	// Events of the replay wait in replayBuf, so the permission events of
+	// held requests (known only at the end) go out in seq order with them.
+	c.replayBuf = &[]Event{}
+	catchUp := func() {
+		var start [][]byte
+		for _, h := range hold {
+			var req incomingControlRequest
+			_ = json.Unmarshal(h.line, &req)
+			if answered[req.RequestID] {
+				continue // an earlier host's answer is on its way to the CLI
+			}
+			if pe, ok := permissionEventOf(req); ok && h.seq > c.cfg.Committed {
+				*c.replayBuf = append(*c.replayBuf, Event{Kind: EventPermission, Permission: &pe, Seq: h.seq})
+			}
+			start = append(start, h.line)
+		}
+		buf := *c.replayBuf
+		c.replayBuf = nil
+		sort.SliceStable(buf, func(i, j int) bool { return buf[i].Seq < buf[j].Seq })
+		for _, e := range buf {
+			c.enqueue(e)
+		}
+		for _, l := range start {
+			c.startControlAt(l, 0, false) // its EventPermission went out above
+		}
+		hold = nil
+		c.caughtUpOnce.Do(func() { close(c.caughtUp) })
+	}
+	if snap.LastSeq == 0 {
+		catchUp()
+	}
+	for {
+		// Read to the end (the exit record or a lost connection), not to
+		// Close: Wait needs the exit.
+		l, err := ls.NextLine(context.Background())
+		if err != nil {
+			break
+		}
+		replayed := l.Seq <= snap.LastSeq
+		if !replayed && c.replayBuf != nil {
+			catchUp() // the record at LastSeq was not a line (never seen)
+		}
+		switch {
+		case l.Partial, l.Meta:
+		case l.In && replayed:
+			c.replayIn(l.Text, l.Seq, answered)
+		case l.In: // this client's own write, already counted by Send
+		case replayed:
+			var p struct {
+				Type      string `json:"type"`
+				RequestID string `json:"request_id"`
+			}
+			_ = json.Unmarshal(l.Text, &p)
+			if p.Type == "control_request" {
+				if pending[p.RequestID] {
+					hold = append(hold, held{l.Text, l.Seq})
+				}
+				break
+			}
+			c.handleLine(l.Text, l.Seq, l.Seq > c.cfg.Committed, false)
+		default:
+			c.handleLine(l.Text, l.Seq, true, true)
+		}
+		if replayed && l.Seq == snap.LastSeq {
+			catchUp()
+		}
+	}
+	if c.replayBuf != nil {
+		catchUp() // the journal ended before LastSeq (the connection was lost)
+	}
+	c.ended()
+}
+
+// emitLine queues an event of a line read by the read loop; during a
+// replay it waits in replayBuf (lineLoop only).
+func (c *Client) emitLine(e Event) {
+	if c.replayBuf != nil {
+		*c.replayBuf = append(*c.replayBuf, e)
+		return
+	}
+	c.enqueue(e)
+}
+
+// replayIn takes a write of an earlier host into the state: a user message
+// is counted as sent (the turn accounting then matches the CLI's echoes) and
+// re-announced as EventSent if it is after Committed; an interrupt is noted;
+// a control_response marks its request answered.
+func (c *Client) replayIn(line []byte, seq int64, answered map[string]bool) {
+	var p struct {
+		Type    string `json:"type"`
+		Request struct {
+			Subtype string `json:"subtype"`
+		} `json:"request"`
+		Response struct {
+			RequestID string `json:"request_id"`
+		} `json:"response"`
+		Message struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &p) != nil {
+		return
+	}
+	switch p.Type {
+	case "control_response":
+		answered[p.Response.RequestID] = true
+	case "control_request":
+		if p.Request.Subtype == "interrupt" {
+			c.turnMu.Lock()
+			c.interrupted, c.ownTurnDue = true, false
+			c.turnMu.Unlock()
+		}
+	case "user":
+		c.turnMu.Lock()
+		steer := c.busy.Load()
+		c.sent++
+		c.announced = c.sent
+		c.interrupted = false
+		c.busy.Store(true)
+		c.turnMu.Unlock()
+		if seq > c.cfg.Committed {
+			s := contentText(p.Message.Content)
+			c.emitLine(Event{Kind: EventSent, Text: s, Steer: steer, Seq: seq})
+		}
+	}
+}
+
+// Detach leaves a kept agent (a keeper process, see transport.Keeper)
+// running and ends this client: its pending callbacks are cancelled and
+// EventExited follows. A later client takes the agent over with
+// Config.Process = transport.Reattach(...). Other processes cannot detach.
+func (c *Client) Detach() error {
+	d, ok := c.proc.(interface{ Detach() error })
+	if !ok {
+		return fmt.Errorf("client: %T cannot detach", c.proc)
+	}
+	if c.closed.Swap(true) {
+		return nil
+	}
+	close(c.closing)
+	c.baseCancel()
+	err := d.Detach()
+	<-c.done
+	return err
+}
+
+// ended runs when the process's output ended.
+func (c *Client) ended() {
 	werr := c.proc.Wait()
 	c.waitOnce.Do(func() { c.waitErr = werr })
 	c.failPending(fmt.Errorf("process ended"))
@@ -841,4 +1087,25 @@ func assistantTextOf(events []claudecli.StreamEvent) string {
 		}
 	}
 	return s
+}
+
+// contentText is the text of a message content: a string, or the text
+// blocks joined.
+func contentText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(raw, &blocks)
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }

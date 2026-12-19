@@ -202,7 +202,11 @@ func (c *Client) track(id string) (*inflightReq, func()) {
 
 // startControl registers an incoming control_request and answers it on its own
 // goroutine, so a slow callback does not stall stdout.
-func (c *Client) startControl(line []byte) {
+func (c *Client) startControl(line []byte) { c.startControlAt(line, 0, true) }
+
+// startControlAt is startControl for a line with a journal seq; show=false
+// keeps EventPermission back (a host before this one already showed it).
+func (c *Client) startControlAt(line []byte, seq int64, show bool) {
 	var probe struct {
 		RequestID string `json:"request_id"`
 	}
@@ -210,8 +214,19 @@ func (c *Client) startControl(line []byte) {
 	_, done := c.track(probe.RequestID)
 	go func() {
 		defer done()
-		c.handleControlRequest(line)
+		c.handleControl(line, seq, show)
 	}()
+}
+
+// permissionEventOf is the EventPermission payload of a can_use_tool request.
+func permissionEventOf(req incomingControlRequest) (PermissionEvent, bool) {
+	if req.Request.Subtype != "can_use_tool" {
+		return PermissionEvent{}, false
+	}
+	return PermissionEvent{
+		RequestID: req.RequestID, ToolName: req.Request.ToolName, ToolUseID: req.Request.ToolUseID,
+		AgentID: req.Request.AgentID, Description: req.Request.Description, Input: req.Request.Input,
+	}, true
 }
 
 // errWithdrawn is the cancel cause of a callback whose request the CLI withdrew.
@@ -220,20 +235,19 @@ var errWithdrawn = errStr2("the CLI withdrew the request")
 // handleControlRequest dispatches an incoming control_request to the configured
 // permission or hook callback and writes the control_response. Unknown or
 // unhandled subtypes get an error response so the CLI does not hang.
-func (c *Client) handleControlRequest(line []byte) {
+func (c *Client) handleControlRequest(line []byte) { c.handleControl(line, 0, true) }
+
+func (c *Client) handleControl(line []byte, seq int64, show bool) {
 	var req incomingControlRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		return
 	}
 
-	isPerm := req.Request.Subtype == "can_use_tool"
-	var pe PermissionEvent
+	pe, isPerm := permissionEventOf(req)
 	if isPerm {
-		pe = PermissionEvent{
-			RequestID: req.RequestID, ToolName: req.Request.ToolName, ToolUseID: req.Request.ToolUseID,
-			AgentID: req.Request.AgentID, Description: req.Request.Description, Input: req.Request.Input,
+		if show {
+			c.emitPermission(EventPermission, pe, seq)
 		}
-		c.emitPermission(EventPermission, pe)
 	}
 
 	data, err := c.dispatchControl(req)
@@ -251,7 +265,7 @@ func (c *Client) handleControlRequest(line []byte) {
 				delete(data, timedOutKey)
 			}
 		}
-		c.emitPermission(EventPermissionDone, pe)
+		c.emitPermission(EventPermissionDone, pe, 0)
 	}
 	if errors.Is(err, errWithdrawn) {
 		return // nobody waits for an answer any more

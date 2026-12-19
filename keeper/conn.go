@@ -99,7 +99,7 @@ func AttachWith(ctx context.Context, dir string, after int64, opt AttachOptions)
 	if !stop() {
 		return fail(ctx.Err()) // ctx ended just now; the deadline may be set
 	}
-	_ = c.SetDeadline(timeZero)
+	_ = c.SetDeadline(time.Time{})
 	k := &Conn{
 		Epoch: hello.Epoch, Snapshot: *hello.Snapshot,
 		c: c, enc: enc, wsem: make(chan struct{}, 1), maxQueue: opt.MaxQueue,

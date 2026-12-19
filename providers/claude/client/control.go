@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -195,12 +196,23 @@ func (c *Client) buildHooksConfig() map[string]any {
 		return nil
 	}
 	out := map[string]any{}
-	for event, matchers := range c.cfg.Hooks {
+	// Ids depend only on the Config (events in name order, then matchers
+	// and callbacks in order): a client that re-attaches to a running CLI
+	// registers the same ids the CLI was initialized with.
+	events := make([]string, 0, len(c.cfg.Hooks))
+	for event := range c.cfg.Hooks {
+		events = append(events, event)
+	}
+	sort.Strings(events)
+	n := 0
+	for _, event := range events {
+		matchers := c.cfg.Hooks[event]
 		var entries []map[string]any
 		for _, m := range matchers {
 			var ids []string
 			for _, cb := range m.Callbacks {
-				id := "hook_" + strconv.FormatInt(c.reqCounter.Add(1), 10)
+				n++
+				id := "hook_" + strconv.Itoa(n)
 				c.pendingMu.Lock()
 				c.hookCallbacks[id] = cb
 				c.pendingMu.Unlock()

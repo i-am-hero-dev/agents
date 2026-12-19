@@ -1,0 +1,228 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/keeper"
+	"github.com/i-am-hero-dev/agents/transport"
+)
+
+// fakeKept is a kept process from a script: the journal lines at attach,
+// then live lines pushed by the test.
+type fakeKept struct {
+	snap  keeper.Snapshot
+	lines chan transport.Line
+	mu    sync.Mutex
+	in    []string
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newFakeKept(snap keeper.Snapshot, journal []transport.Line) *fakeKept {
+	f := &fakeKept{snap: snap, lines: make(chan transport.Line, 100), done: make(chan struct{})}
+	for _, l := range journal {
+		f.lines <- l
+	}
+	return f
+}
+
+func (f *fakeKept) NextLine(ctx context.Context) (transport.Line, error) {
+	select {
+	case l := <-f.lines:
+		return l, nil
+	case <-f.done:
+		return transport.Line{}, io.EOF
+	}
+}
+func (f *fakeKept) Snapshot() keeper.Snapshot { return f.snap }
+func (f *fakeKept) Epoch() int64              { return 2 }
+func (f *fakeKept) Stdin() io.WriteCloser     { return fakeIn{f} }
+func (f *fakeKept) Stdout() io.Reader         { panic("Stdout on a LineSource") }
+func (f *fakeKept) Wait() error               { <-f.done; return nil }
+func (f *fakeKept) State() *os.ProcessState   { return nil }
+func (f *fakeKept) Stop(time.Duration, <-chan struct{}) {
+	f.once.Do(func() { close(f.done) })
+}
+func (f *fakeKept) Detach() error { f.once.Do(func() { close(f.done) }); return nil }
+
+func (f *fakeKept) written() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.in...)
+}
+
+type fakeIn struct{ f *fakeKept }
+
+func (w fakeIn) Write(b []byte) (int, error) {
+	w.f.mu.Lock()
+	w.f.in = append(w.f.in, strings.TrimSpace(string(b)))
+	w.f.mu.Unlock()
+	return len(b), nil
+}
+func (w fakeIn) Close() error { w.f.once.Do(func() { close(w.f.done) }); return nil }
+
+func out(seq int64, s string) transport.Line { return transport.Line{Seq: seq, Text: []byte(s)} }
+func in(seq int64, s string) transport.Line {
+	return transport.Line{Seq: seq, Text: []byte(s), In: true}
+}
+
+const (
+	askA   = `{"type":"control_request","request_id":"A","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}`
+	askB   = `{"type":"control_request","request_id":"B","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}`
+	answer = `{"type":"control_response","response":{"subtype":"success","request_id":"A","response":{"behavior":"allow"}}}`
+)
+
+// A pending request an earlier host already answered (its response is in
+// the journal, not yet delivered) is not asked again; one never answered is
+// asked once. Events up to Committed are not emitted, later ones once; a
+// replayed user message counts as sent, so Busy matches the CLI.
+func TestReattachReplayBoundary(t *testing.T) {
+	user := `{"type":"user","message":{"role":"user","content":"hi"}}`
+	echo := `{"type":"user","isReplay":true,"message":{"role":"user","content":"hi"}}`
+	journal := []transport.Line{
+		in(1, user),
+		out(2, echo),
+		out(3, `{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}`),
+		out(4, askA),
+		in(5, answer),
+		out(6, askB),
+		out(7, `{"type":"system","subtype":"status"}`),
+	}
+	f := newFakeKept(keeper.Snapshot{
+		Running: true, LastSeq: 7,
+		Pending: []keeper.Pending{{RequestID: "A", Seq: 4}, {RequestID: "B", Seq: 6}},
+	}, journal)
+
+	var asked []string
+	var amu sync.Mutex
+	var evs []Event
+	var emu sync.Mutex
+	var n atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{
+		Process: f, Committed: 3,
+		CanUseTool: func(_ context.Context, _ string, _ json.RawMessage, p PermissionContext) (PermissionResult, error) {
+			amu.Lock()
+			asked = append(asked, "x")
+			amu.Unlock()
+			n.Add(1)
+			return Allow(), nil
+		},
+		OnEvent: func(e Event) { emu.Lock(); evs = append(evs, e); emu.Unlock() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Busy() {
+		t.Fatal("a turn runs in the journal, but the client is idle")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for n.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n.Load() != 1 {
+		t.Fatalf("asked %d times, want 1 (only B)", n.Load())
+	}
+	w := f.written()
+	if len(w) != 1 || !strings.Contains(w[0], `"request_id":"B"`) {
+		t.Fatalf("written %q", w)
+	}
+	// Live: the result ends the turn.
+	f.lines <- out(8, `{"type":"result","subtype":"success","result":"done"}`)
+	for c.Busy() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.Busy() {
+		t.Fatal("still busy after the result")
+	}
+	_ = c.Detach()
+
+	emu.Lock()
+	defer emu.Unlock()
+	var seqs []int64
+	for _, e := range evs {
+		if e.Seq != 0 && e.Seq <= 3 {
+			t.Fatalf("event %d is at or before Committed: %+v", e.Seq, e.Kind)
+		}
+		if e.Seq != 0 {
+			seqs = append(seqs, e.Seq)
+		}
+	}
+	// 6: EventPermission for B; 7: the status line; 8: the result.
+	want := []int64{6, 7, 8}
+	if len(seqs) != len(want) {
+		t.Fatalf("event seqs %v, want %v", seqs, want)
+	}
+	for i := range want {
+		if seqs[i] != want[i] {
+			t.Fatalf("event seqs %v, want %v", seqs, want)
+		}
+	}
+}
+
+// The record at LastSeq may be one that is not a line (an EOF, a signal):
+// New still returns, and the live lines after it go out.
+func TestReattachLastSeqNotALine(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 3, Pending: []keeper.Pending{{RequestID: "B", Seq: 2}}},
+		[]transport.Line{
+			in(1, `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}`),
+			out(2, askB),
+			{Seq: 3, Meta: true},
+		})
+	var n atomic.Int32
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{
+		Process: f,
+		CanUseTool: func(context.Context, string, json.RawMessage, PermissionContext) (PermissionResult, error) {
+			n.Add(1)
+			return Allow(), nil
+		},
+		OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	deadline := time.Now().Add(2 * time.Second)
+	for n.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n.Load() != 1 {
+		t.Fatalf("held request asked %d times", n.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evs) == 0 || evs[0].Kind != EventSent || evs[0].Text != "a\nb" || evs[0].Seq != 1 {
+		t.Fatalf("first event %+v", evs)
+	}
+}
+
+// A Process attached after a seq other than 0 cannot rebuild the state.
+func TestReattachNeedsJournalFromStart(t *testing.T) {
+	f := &afterKept{newFakeKept(keeper.Snapshot{}, nil)}
+	if _, err := New(context.Background(), Config{Process: f}); err == nil {
+		t.Fatal("a Process attached after seq 5 was accepted")
+	}
+	if _, err := New(context.Background(), Config{Process: plainProc{}}); err == nil {
+		t.Fatal("a Process that is no LineSource was accepted")
+	}
+}
+
+type afterKept struct{ *fakeKept }
+
+func (afterKept) After() int64 { return 5 }
+
+type plainProc struct{ transport.Process }

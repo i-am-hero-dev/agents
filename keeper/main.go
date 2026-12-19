@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-var timeZero time.Time
-
 // Main runs a keeper from command-line arguments and returns the exit code,
 // for a host app's own subcommand (e.g. `myapp keep ...`):
 //

@@ -2,10 +2,12 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 )
 
@@ -65,17 +67,22 @@ type Event struct {
 	// first, then one more per restart; 0 outside a Session. The last events
 	// of a process that ended can arrive after its successor's EventStarted.
 	Proc int
+	// Seq is the keeper journal seq of the line this event came from, when
+	// the process is a transport.LineSource (a keeper); 0 otherwise. A
+	// consumer that records the last Seq it handled re-attaches with it as
+	// Config.Committed and gets every later event once.
+	Seq int64
 
 	epoch   int64 // EventStream: results read before this line (see Client.results)
 	taken   int64 // EventStream: echoes read before this line
 	echoing bool  // EventStream: the CLI had echoed a message before this line
 }
 
-func (c *Client) emitPermission(kind EventKind, pe PermissionEvent) {
+func (c *Client) emitPermission(kind EventKind, pe PermissionEvent, seq int64) {
 	if c.qcond == nil { // a bare Client in unit tests has no event queue
 		return
 	}
-	c.enqueue(Event{Kind: kind, Permission: &pe})
+	c.enqueue(Event{Kind: kind, Permission: &pe, Seq: seq})
 }
 
 // Send writes a user message and returns without waiting for the reply. The
@@ -120,6 +127,16 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 		Type:    "user",
 		Message: userMessageBody{Role: "user", Content: content},
 	}); err != nil {
+		if errors.Is(err, keeper.ErrUncertain) {
+			// The keeper may have taken it: count it as sent (the CLI's echo
+			// will say), and tell the caller not to send it again.
+			c.enqueue(Event{Kind: EventSent, Text: summary, Steer: steer})
+			c.turnMu.Lock()
+			c.announced = seq
+			c.turnCond.Broadcast()
+			c.turnMu.Unlock()
+			return fmt.Errorf("%w: %w", ErrMaybeSent, err)
+		}
 		c.turnMu.Lock()
 		c.sent--
 		if c.echoing {
@@ -174,3 +191,7 @@ func (c *Client) StopTask(ctx context.Context, taskID string) error {
 	_, err := c.sendControl(ctx, "stop_task", map[string]any{"task_id": taskID})
 	return err
 }
+
+// ErrMaybeSent: the message may have reached the agent (a kept process lost
+// the answer to the write). It is counted as sent; do not send it again.
+var ErrMaybeSent = errors.New("client: message may have been sent")
