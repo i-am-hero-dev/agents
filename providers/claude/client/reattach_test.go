@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,7 +84,11 @@ func (w fakeIn) Write(b []byte) (int, error) {
 	w.f.lines <- in(w.f.seq, line)
 	w.f.seq++
 	w.f.lines <- transport.Line{Seq: w.f.seq, Done: true, Ref: w.f.seq - 1, Failed: w.f.failWrites}
+	failed := w.f.failWrites
 	w.f.mu.Unlock()
+	if failed { // the keeper's answer, as the done record says
+		return 0, fmt.Errorf("%w (%w)", keeper.ErrFailed, keeper.ErrRecorded)
+	}
 	return len(b), nil
 }
 func (w fakeIn) Close() error { w.f.once.Do(func() { close(w.f.done) }); return nil }
@@ -372,8 +378,8 @@ func TestKeptFailedWriteIsNotSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Detach()
-	if err := c.Send(ctx, "lost"); err != nil {
-		t.Fatal(err)
+	if err := c.Send(ctx, "lost"); !errors.Is(err, keeper.ErrFailed) {
+		t.Fatalf("send: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for c.Busy() && time.Now().Before(deadline) {
@@ -444,6 +450,108 @@ func TestReattachTimeoutOutcome(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if len(evs) != 2 || evs[1].Kind != EventPermissionDone || evs[1].Permission.Outcome != "timeout" {
+		t.Fatalf("events %+v", evs)
+	}
+}
+
+// Two writes waiting for their outcomes, with output between them: events
+// go out in journal order once both are known.
+func TestKeptOverlappingWritesInOrder(t *testing.T) {
+	u := func(s string) string {
+		return `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"` + s + `"}]}}`
+	}
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 5}, []transport.Line{
+		in(1, u("a")),
+		out(2, `{"type":"system","subtype":"status"}`),
+		in(3, u("b")),
+		done(4, 1),
+		done(5, 3),
+	})
+	var mu sync.Mutex
+	var seqs []int64
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, OnEvent: func(e Event) { mu.Lock(); seqs = append(seqs, e.Seq); mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(seqs, []int64{1, 2, 3}) {
+		t.Fatalf("seqs %v", seqs)
+	}
+}
+
+// The turn's echo and result are journaled before the message's done
+// record: after the replay the turn is over, not busy.
+func TestReattachResultBeforeDone(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 4}, []transport.Line{
+		in(1, `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a"}]}}`),
+		out(2, `{"type":"user","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"a"}]}}`),
+		out(3, `{"type":"result","subtype":"success","result":"done"}`),
+		done(4, 1),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	if c.Busy() {
+		t.Fatal("a finished turn is busy after the replay")
+	}
+}
+
+// The stream ends with a write whose outcome was never recorded: the
+// agent's later output is still delivered, and the exit says so.
+func TestKeptUnresolvedWriteAtEnd(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true}, nil)
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lines <- in(1, `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a"}]}}`)
+	f.lines <- out(2, `{"type":"system","subtype":"status"}`)
+	f.Stop(0, nil)
+	<-c.Done()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(evs)
+		last := Event{}
+		if n > 0 {
+			last = evs[n-1]
+		}
+		mu.Unlock()
+		if last.Kind == EventExited {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var stream, exited int
+	for _, e := range evs {
+		switch e.Kind {
+		case EventSent:
+			t.Fatal("an unresolved write was announced")
+		case EventStream:
+			stream++
+		case EventExited:
+			exited++
+			if !errors.Is(e.Err, ErrMaybeSent) {
+				t.Fatalf("exit err %v", e.Err)
+			}
+		}
+	}
+	if stream != 1 || exited != 1 {
 		t.Fatalf("events %+v", evs)
 	}
 }

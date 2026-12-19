@@ -388,16 +388,26 @@ func (k *keeper) settleLocked(o *outcome, code, msg string) {
 		return
 	default:
 	}
-	o.code, o.msg = code, msg
-	close(o.done)
-	// The outcome is journaled too: a controller replaying the journal
-	// learns from it whether a write reached the agent. Past the quota it is
-	// not (the agent is being ended then anyway).
+	// The outcome is journaled before it is answered: a controller
+	// replaying the journal learns from it whether a write reached the agent.
+	// Done records are never refused by the quota (at most one per command,
+	// and commands are). If it cannot be written (a disk error), the answer
+	// is CodeUnrecorded and the controller is disconnected: it re-attaches
+	// and must treat the command as uncertain.
 	if o.id != "" && k.j != nil {
-		if rec, err := k.j.append(Record{Kind: KindDone, Time: time.Now().UTC(), ID: o.id, Ref: o.seq, Code: code, Msg: msg}); err == nil {
+		rec, err := k.j.append(Record{Kind: KindDone, Time: time.Now().UTC(), ID: o.id, Ref: o.seq, Code: code, Msg: msg})
+		if err != nil {
+			code, msg = CodeUnrecorded, err.Error()
+			if k.ctl != nil {
+				k.ctl.close()
+				k.ctl = nil
+			}
+		} else {
 			k.forwardLocked(&rec)
 		}
 	}
+	o.code, o.msg = code, msg
+	close(o.done)
 }
 
 // finish writes exit.json, then the exit record. It reports a failure of

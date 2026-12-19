@@ -437,3 +437,41 @@ func TestCommandOutcomeOnLostConnection(t *testing.T) {
 		t.Fatalf("same id twice: %v", err)
 	}
 }
+
+// A done record is never refused by the quota: a write that fit is always
+// followed by its outcome.
+func TestDoneFitsPastQuota(t *testing.T) {
+	dir, _ := start(t, func(c *Config) {
+		c.MaxJournal = 300
+		c.Args = []string{"sh", "-c", "exec cat >/dev/null"}
+		c.Env = nil
+	})
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	seq, _, err := c.Write(ctx, "w", strings.Repeat("x", 150))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := ReadJournal(dir)
+	if err != nil || len(recs) != 2 || recs[1].Kind != KindDone || recs[1].Ref != seq {
+		t.Fatalf("journal %+v %v", recs, err)
+	}
+}
+
+// An outcome that cannot be journaled is not acknowledged as done: the
+// answer is CodeUnrecorded (ErrUncertain for the controller).
+func TestDoneUnrecorded(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close() // every write fails
+	k := &keeper{j: &journal{f: f}}
+	o := &outcome{id: "x", seq: 1, done: make(chan struct{})}
+	k.settleLocked(o, "", "")
+	<-o.done
+	if o.code != CodeUnrecorded {
+		t.Fatalf("code %q", o.code)
+	}
+}

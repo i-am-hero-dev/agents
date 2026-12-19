@@ -138,6 +138,9 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 			c.turnMu.Unlock()
 			return fmt.Errorf("%w: %w", ErrMaybeSent, err)
 		}
+		if c.kept && errors.Is(err, keeper.ErrRecorded) {
+			return err // journaled: its done record takes it back, once
+		}
 		c.turnMu.Lock()
 		c.sent--
 

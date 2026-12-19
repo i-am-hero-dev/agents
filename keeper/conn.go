@@ -284,13 +284,21 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 		if m.T == "ack" {
 			return m.Seq, m.Dup, nil
 		}
+		rec := func(err error) error {
+			if m.Seq > 0 {
+				return fmt.Errorf("%w (%w)", err, ErrRecorded)
+			}
+			return err
+		}
 		switch m.Code {
 		case CodeFenced:
 			return 0, false, ErrFenced
 		case CodeExited:
-			return m.Seq, false, fmt.Errorf("%w: %s", ErrExited, m.Msg)
+			return m.Seq, false, rec(fmt.Errorf("%w: %s", ErrExited, m.Msg))
 		case CodeFailed:
-			return m.Seq, m.Dup, fmt.Errorf("%w: %s", ErrFailed, m.Msg)
+			return m.Seq, m.Dup, rec(fmt.Errorf("%w: %s", ErrFailed, m.Msg))
+		case CodeUnrecorded:
+			return m.Seq, m.Dup, fmt.Errorf("%w: %s", ErrUncertain, m.Msg)
 		}
 		return 0, false, fmt.Errorf("keeper: %s: %s", m.Code, m.Msg)
 	case <-k.done:

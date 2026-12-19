@@ -120,6 +120,9 @@ const (
 	// CodeCursor: the attach cursor is past the end of the journal (seq
 	// holds the last seq).
 	CodeCursor = "cursor"
+	// CodeUnrecorded: the command was carried out or not, but its done
+	// record could not be journaled; the controller is disconnected.
+	CodeUnrecorded = "unrecorded"
 )
 
 var (
@@ -140,6 +143,9 @@ var (
 	// ErrCanceled: the command was not sent (its context ended first); it
 	// may be sent again with the same id.
 	ErrCanceled = errors.New("keeper: command not sent")
+	// ErrRecorded wraps ErrFailed/ErrExited for a command that is in the
+	// journal: its done record, which follows, holds the same outcome.
+	ErrRecorded = errors.New("keeper: command journaled")
 	// ErrVersion: the keeper speaks another protocol version.
 	ErrVersion = errors.New("keeper: protocol version mismatch")
 )

@@ -35,7 +35,6 @@ import (
 	"log/slog"
 	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -279,6 +278,7 @@ type Client struct {
 	caughtUp     chan struct{}
 	caughtUpOnce sync.Once
 	catchErr     error       // set before caughtUp closes when the journal could not be read
+	unresolved   error       // kept: writes whose outcome the journal never recorded
 	lineOut      func(Event) // lineLoop's ordered output (kept processes); read loop only
 	kept         bool        // the process is a LineSource: lineLoop publishes the replayable events
 
@@ -639,6 +639,71 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 	if snap.LastSeq == 0 {
 		catchUp(true)
 	}
+	// process applies one line that is not a write (agent output) in
+	// journal order.
+	process := func(l transport.Line) {
+		replayed := l.Seq <= snap.LastSeq
+		emit := l.Seq > c.cfg.Committed
+		if l.Partial || l.Meta {
+			return
+		}
+		var p struct {
+			Type      string `json:"type"`
+			RequestID string `json:"request_id"`
+		}
+		_ = json.Unmarshal(l.Text, &p)
+		switch p.Type {
+		case "control_request":
+			var req incomingControlRequest
+			_ = json.Unmarshal(l.Text, &req)
+			if pe, ok := permissionEventOf(req); ok {
+				st.perms[req.RequestID] = pe
+				if emit {
+					st.out(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq})
+				}
+			}
+			switch {
+			case !replayed:
+				c.startControlAt(l.Text, l.Seq, false)
+			case pending[req.RequestID]:
+				hold = append(hold, held{req.RequestID, l.Text})
+			}
+		case "control_cancel_request":
+			c.settle(st, p.RequestID, PermissionEvent{Outcome: "cancelled"}, l.Seq, emit)
+			c.handleLine(l.Text, l.Seq, false, false)
+		default:
+			c.handleLine(l.Text, l.Seq, emit, false)
+		}
+	}
+	// A write is applied only once its done record says it reached the
+	// agent. Until then it and every line after it wait in queue, so state
+	// and events follow journal order exactly.
+	var queue []transport.Line
+	outcome := map[int64]bool{} // write seq -> reached the agent
+	drain := func() {
+		for len(queue) > 0 {
+			h := queue[0]
+			if h.In {
+				ok, known := outcome[h.Seq]
+				if !known {
+					break
+				}
+				delete(outcome, h.Seq)
+				w := st.waitIn[h.Seq]
+				delete(st.waitIn, h.Seq)
+				switch {
+				case ok:
+					c.inLine(h.Text, h.Seq, w.replayed, h.Seq > c.cfg.Committed, h.Note, st)
+				case !w.replayed && w.user:
+					c.unsend() // this host counted it at Send; it never reached the agent
+				}
+			} else {
+				process(h)
+			}
+			queue = queue[1:]
+		}
+		tryDispatch()
+	}
 	for {
 		// Read to the end (the exit record or a lost connection), not to
 		// Close: Wait needs the exit.
@@ -652,59 +717,39 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 					c.caughtUpOnce.Do(func() { close(c.caughtUp) })
 				}
 			}
+			// What the agent wrote happened; writes with no recorded
+			// outcome are not applied, and the exit says so.
+			n := 0
+			for _, h := range queue {
+				if h.In {
+					if _, known := outcome[h.Seq]; !known {
+						n++
+						continue
+					}
+				}
+				queue = []transport.Line{h}
+				drain()
+			}
+			queue = nil
+			if n > 0 {
+				c.unresolved = fmt.Errorf("%w: %d write(s) to the agent with no recorded outcome", ErrMaybeSent, n)
+			}
 			break
 		}
 		replayed := l.Seq <= snap.LastSeq
 		if !replayed && !caught {
 			catchUp(true) // the record at LastSeq was not a line
 		}
-		emit := l.Seq > c.cfg.Committed
 		switch {
-		case l.Partial, l.Meta:
-		case l.In:
-			// Applied when its outcome says it reached the agent.
-			st.waitIn[l.Seq] = waitingIn{line: l.Text, note: l.Note, replayed: replayed, respID: responseID(l.Text)}
 		case l.Done:
-			if w, ok := st.waitIn[l.Ref]; ok {
-				delete(st.waitIn, l.Ref)
-				switch {
-				case !l.Failed:
-					c.inLine(w.line, l.Ref, w.replayed, l.Ref > c.cfg.Committed, w.note, st)
-				case !w.replayed && isUserLine(w.line):
-					c.unsend() // this host counted it at Send; it never reached the agent
-				}
-				st.flush()
-				tryDispatch()
-			}
+			outcome[l.Ref] = !l.Failed
+		case l.In:
+			st.waitIn[l.Seq] = waitingIn{replayed: replayed, user: isUserLine(l.Text), respID: responseID(l.Text)}
+			queue = append(queue, l)
 		default:
-			var p struct {
-				Type      string `json:"type"`
-				RequestID string `json:"request_id"`
-			}
-			_ = json.Unmarshal(l.Text, &p)
-			switch p.Type {
-			case "control_request":
-				var req incomingControlRequest
-				_ = json.Unmarshal(l.Text, &req)
-				if pe, ok := permissionEventOf(req); ok {
-					st.perms[req.RequestID] = pe
-					if emit {
-						st.out(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq})
-					}
-				}
-				switch {
-				case !replayed:
-					c.startControlAt(l.Text, l.Seq, false)
-				case pending[req.RequestID]:
-					hold = append(hold, held{req.RequestID, l.Text})
-				}
-			case "control_cancel_request":
-				c.settle(st, p.RequestID, PermissionEvent{Outcome: "cancelled"}, l.Seq, emit)
-				c.handleLine(l.Text, l.Seq, false, false)
-			default:
-				c.handleLine(l.Text, l.Seq, emit, false)
-			}
+			queue = append(queue, l)
 		}
+		drain()
 		if replayed && l.Seq == snap.LastSeq && !caught {
 			catchUp(true)
 		}
@@ -713,42 +758,22 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 }
 
 // keptState is what lineLoop knows of a kept process: its permission
-// requests, and the writes whose outcome it waits for. While a write waits,
-// the events after it wait too (buf), so they go out in seq order once the
-// write is known to have reached the agent (or dropped if it did not).
+// requests, and the writes whose outcome it waits for.
 type keptState struct {
 	c       *Client
 	perms   map[string]PermissionEvent // can_use_tool requests by id
 	settled map[string]bool            // answered or withdrawn
-	waitIn  map[int64]waitingIn        // writes by seq, outcome not read yet
-	buf     []Event
+	waitIn  map[int64]waitingIn        // writes by seq, outcome not applied yet
 }
 
 type waitingIn struct {
-	line     []byte
-	note     string
 	replayed bool
+	user     bool   // a user message
 	respID   string // the request a control_response answers
 }
 
-func (st *keptState) out(e Event) {
-	if len(st.waitIn) > 0 {
-		st.buf = append(st.buf, e)
-		return
-	}
-	st.c.enqueue(e)
-}
-
-func (st *keptState) flush() {
-	if len(st.waitIn) > 0 {
-		return
-	}
-	sort.SliceStable(st.buf, func(i, j int) bool { return st.buf[i].Seq < st.buf[j].Seq })
-	for _, e := range st.buf {
-		st.c.enqueue(e)
-	}
-	st.buf = nil
-}
+// out emits e; lineLoop calls it in journal order.
+func (st *keptState) out(e Event) { st.c.enqueue(e) }
 
 // answering: an answer to request id is written, its outcome not known.
 func (st *keptState) answering(id string) bool {
@@ -1231,7 +1256,10 @@ func (c *Client) Wait() error {
 func (c *Client) exitErr() error {
 	c.waitOnce.Do(func() {}) // ensure waitErr is settled if readLoop set it
 	if c.waitErr == nil {
-		return nil
+		return c.unresolved
+	}
+	if c.unresolved != nil {
+		return errors.Join(c.waitErr, c.unresolved)
 	}
 	if s := c.stderrTail.snippet(); s != "" {
 		return fmt.Errorf("%w: %s", c.waitErr, s)

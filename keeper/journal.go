@@ -46,7 +46,7 @@ func createJournal(dir string, max int64, sync bool) (*journal, error) {
 func (j *journal) last() int64 { return int64(len(j.offs)) }
 
 // append numbers r, writes it and returns it with its seq. Past the quota it
-// refuses everything but the exit record, which always fits.
+// refuses everything but the exit and done records, which always fit.
 func (j *journal) append(r Record) (Record, error) {
 	r.Seq = j.last() + 1
 	b, err := json.Marshal(r)
@@ -54,7 +54,7 @@ func (j *journal) append(r Record) (Record, error) {
 		return r, err
 	}
 	b = append(b, '\n')
-	if j.max > 0 && j.size+int64(len(b)) > j.max && r.Kind != KindExit {
+	if j.max > 0 && j.size+int64(len(b)) > j.max && r.Kind != KindExit && r.Kind != KindDone {
 		return r, errQuota
 	}
 	if _, err := j.f.WriteAt(b, j.size); err != nil {
