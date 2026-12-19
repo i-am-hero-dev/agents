@@ -80,6 +80,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 	t.Run("approval allow and deny", func(t *testing.T) {
 		s := open(t)
 		defer s.Close()
+		if !s.Capabilities().Approvals {
+			t.Skip("session does not advertise the required capabilities")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		ch, err := s.Events(ctx, 0)
@@ -138,6 +141,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 	t.Run("rich input", func(t *testing.T) {
 		s := open(t)
 		defer s.Close()
+		if !s.Capabilities().Images {
+			t.Skip("session does not advertise the required capabilities")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		err := s.SendParts(ctx, []agent.Part{{Text: "a", File: "b"}})
@@ -164,6 +170,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 	t.Run("model, mode, compact", func(t *testing.T) {
 		s := open(t)
 		defer s.Close()
+		if !s.Capabilities().SetModel || !s.Capabilities().SetPermissionMode || !s.Capabilities().Compact {
+			t.Skip("session does not advertise the required capabilities")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		ch, err := s.Events(ctx, 0)
@@ -202,6 +211,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 	t.Run("stop keeps the session", func(t *testing.T) {
 		s := open(t)
 		defer s.Close()
+		if !s.Capabilities().Resume {
+			t.Skip("session does not advertise the required capabilities")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		ch, err := s.Events(ctx, 0)
@@ -228,6 +240,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 	t.Run("background task", func(t *testing.T) {
 		s := open(t)
 		defer s.Close()
+		if !s.Capabilities().Tasks {
+			t.Skip("session does not advertise the required capabilities")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		ch, err := s.Events(ctx, 0)
@@ -308,6 +323,10 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 
 	t.Run("release reacquire close", func(t *testing.T) {
 		s := open(t)
+		defer s.Close()
+		if !s.Capabilities().Release {
+			t.Skip("session does not advertise the required capabilities")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		ch, err := s.Events(ctx, 0)

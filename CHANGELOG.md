@@ -22,5 +22,11 @@ First public release.
 ### Removed
 - v0.0.1 is retracted: it was tagged before the history was squashed. Use v0.0.2.
 
+### Upgrading from earlier pseudo-versions of this module
+- Import paths: `claudecli`, `client`, `runner`, `sessions`, `clitest` → `providers/claude/<same>`; `host/claudehost` → `providers/claude/claudehost`; `graph`, `fleet` → `flow/<same>`. Removed: `graphweb`, `cag web`, `runserver`, `cmd/cag-runserver`, `transport.Remote`.
+- Session types moved from `host` to `agent`; `host` keeps deprecated aliases (same types and error values). Errors of the moved types read `agent:` instead of `host:`.
+- **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
+- `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
+
 [Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.2...HEAD
 [0.0.2]: https://github.com/i-am-hero-dev/agents/releases/tag/v0.0.2

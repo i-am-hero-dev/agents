@@ -50,6 +50,24 @@ connection resumed the same thread and observed it as active. Both
 subscriptions independently returned `unsubscribed` when released.
 The probe used no live model credentials.
 
-Acceptance still requires disconnecting the original client during
-inference and during a pending approval, observing the resumed events
-and approval, and verifying one decision advances the turn.
+The Go provider exposes `Daemon` for the supervisor and `Open` for
+each host client. Persist `Session.ThreadID()` alongside the host session
+identity. On host replacement, restore it in `Config.ThreadID` and call
+`Attach`. A missing rollout surfaces as `ErrNoRollout` without replacing
+the thread ID. `Detach` ends the client connection, while `Stop`
+interrupts any active turn and unsubscribes. The service supervisor
+keeps the daemon running independently. Give one host controller
+authority over a thread at a time.
+
+Run the real-binary scenarios with:
+
+```sh
+go test -race -tags integration ./providers/codex ./host/hosttest
+```
+
+Both reconnect tests kill the first host process. One holds the model
+response until the replacement host observes a busy turn and the gap.
+The other waits for a command approval to be replayed, then checks
+that a duplicate answer is rejected and the command's marker is written
+once. The tests use a temporary Codex home and a local fake Responses
+API, with no live model credentials.
