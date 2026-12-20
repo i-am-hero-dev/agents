@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-21
+
+### Added
+- The Codex provider supports headless app-server sessions.
+- Use `Host.Attach` to persist a keeper ID before the first send. `SendCommand`, `InterruptCommand` and `CommandOutcome` support deduplication and receipt lookup across host restarts for the same keeper.
+
+### Fixed
+- Retry preserves an accepted recovery self-check when startup reports a failure.
+
 ## [0.0.4] - 2026-12-20
 
 ### Added
@@ -47,6 +56,8 @@ First public release.
 - **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
 - `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
 
-[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.3...HEAD
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.5...HEAD
+[0.0.5]: https://github.com/i-am-hero-dev/agents/compare/v0.0.4...v0.0.5
+[0.0.4]: https://github.com/i-am-hero-dev/agents/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/i-am-hero-dev/agents/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/i-am-hero-dev/agents/releases/tag/v0.0.2
