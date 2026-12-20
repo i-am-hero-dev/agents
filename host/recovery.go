@@ -305,6 +305,8 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	e.retryMu.Lock() // one Retry at a time; the hold is read under it
+	defer e.retryMu.Unlock()
 	e.mu.Lock()
 	held := e.rec.Intervention != "" || e.rec.Failed != ""
 	e.mu.Unlock()
@@ -317,15 +319,23 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		if took {
-			e.mu.Lock()
-			e.rec.Intervention, e.rec.Failed = "", ""
-			e.mu.Unlock()
-			if err := h.save(e); err != nil {
-				return err
+		if !took {
+			// TakeOver may have replayed the journal: if the turn ended
+			// there, nothing is left to check.
+			wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := e.waitApplied(wctx, e.s.Log().Last())
+			cancel()
+			if err != nil {
+				return fmt.Errorf("host: %s: retry: %w", id, err)
 			}
-			e.s.Log().Append(Event{Kind: EventOther, Text: "retry: the kept agent is still running"})
-			return nil
+			e.mu.Lock()
+			took = !e.rec.Active
+			e.mu.Unlock()
+			if took {
+				return h.liftHold(e, "retry: the turn had already ended")
+			}
+		} else {
+			return h.liftHold(e, "retry: the kept agent is still running")
 		}
 	}
 	e.mu.Lock()
@@ -352,6 +362,22 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 		h.saved(e)
 	}
 	return err
+}
+
+// liftHold clears the hold and saves; a failed save puts the hold back.
+func (h *Host) liftHold(e *entry, note string) error {
+	e.mu.Lock()
+	prevI, prevF := e.rec.Intervention, e.rec.Failed
+	e.rec.Intervention, e.rec.Failed = "", ""
+	e.mu.Unlock()
+	if err := h.save(e); err != nil {
+		e.mu.Lock()
+		e.rec.Intervention, e.rec.Failed = prevI, prevF
+		e.mu.Unlock()
+		return err
+	}
+	e.s.Log().Append(Event{Kind: EventOther, Text: note})
+	return nil
 }
 
 // Interrupt stops the session's running turn on a person's behalf: if its

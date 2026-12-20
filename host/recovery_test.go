@@ -984,3 +984,102 @@ func TestKeptAgentGoneAtTakeOver(t *testing.T) {
 		t.Fatalf("a kept turn was resumed at startup: %d messages", n)
 	}
 }
+
+func keptIntervention(t *testing.T, k *keptFake, cfg host.Config) (*host.Host, agent.Session) {
+	t.Helper()
+	cfg.Open = func(host.Spec) (agent.Session, error) { return k, nil }
+	h, _ := host.New(cfg)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	k.take = func() (bool, error) { return false, errors.New("gone") }
+	if err := h.Send(context.Background(), "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	s.Log().Append(agent.Event{Kind: agent.EventExited, Detached: true})
+	waitEvent(t, s, agent.EventIntervention, 1, nil)
+	return h, s
+}
+
+// Two Retry calls at once on a kept session whose agent is gone: one
+// self-check, the other finds no hold.
+func TestRetryConcurrentOneSelfCheck(t *testing.T) {
+	ctx := context.Background()
+	release := make(chan struct{})
+	k := &keptFake{Session: hosttest.New("a")}
+	h, _ := keptIntervention(t, k, host.Config{})
+	defer h.Shutdown(ctx)
+	base := k.takeOvers.Load()
+	k.take = func() (bool, error) { <-release; return false, nil }
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { errs <- h.Retry(ctx, "a") }()
+	}
+	waitCount(t, "take-overs", func() int { return int(k.takeOvers.Load() - base) }, 1)
+	close(release)
+	e1, e2 := <-errs, <-errs
+	if (e1 == nil) == (e2 == nil) {
+		t.Fatalf("want exactly one Retry to succeed: %v, %v", e1, e2)
+	}
+	if err := errors.Join(e1, e2); !strings.Contains(err.Error(), "nothing to retry") {
+		t.Fatalf("the second error: %v", err)
+	}
+	waitCount(t, "messages", k.sent, 2)
+	time.Sleep(50 * time.Millisecond)
+	if n := k.sent(); n != 2 {
+		t.Fatalf("self-checks sent: %d messages", n-1)
+	}
+	if n := k.takeOvers.Load() - base; n != 1 {
+		t.Fatalf("take-overs: %d", n)
+	}
+}
+
+// The journal replayed in TakeOver ended the turn: Retry lifts the hold and
+// sends nothing.
+func TestRetryTurnEndedInJournal(t *testing.T) {
+	ctx := context.Background()
+	k := &keptFake{Session: hosttest.New("a")}
+	h, s := keptIntervention(t, k, host.Config{})
+	defer h.Shutdown(ctx)
+	k.take = func() (bool, error) {
+		s.Log().Append(agent.Event{Kind: agent.EventAccepted})
+		s.Log().Append(agent.Event{Kind: agent.EventTurnEnd})
+		return false, nil
+	}
+	if err := h.Retry(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range h.List() {
+		if info.State == agent.StateIntervention || info.State == agent.StateFailed {
+			t.Fatalf("the hold is still on: %+v", info)
+		}
+	}
+	if n := k.sent(); n != 1 {
+		t.Fatalf("Retry sent a self-check for an ended turn: %d messages", n)
+	}
+}
+
+// TakeOver true, the save fails: the hold stays, nothing is lost in memory.
+func TestRetryTookOverSaveFails(t *testing.T) {
+	ctx := context.Background()
+	reg, dir := newReg(t)
+	k := &keptFake{Session: hosttest.New("a")}
+	h, _ := keptIntervention(t, k, host.Config{Registry: reg})
+	defer h.Shutdown(ctx)
+	k.take = nil // reachable
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if f, err := os.Create(filepath.Join(dir, "probe")); err == nil {
+		f.Close()
+		t.Skip("the registry dir is writable anyway (root?)")
+	}
+	if err := h.Retry(ctx, "a"); err == nil {
+		t.Fatal("Retry went on without a working registry")
+	}
+	os.Chmod(dir, 0o700)
+	// The hold is back in memory: a second Retry does not say "nothing to retry".
+	if err := h.Retry(ctx, "a"); err != nil {
+		t.Fatalf("Retry after repair: %v", err)
+	}
+}

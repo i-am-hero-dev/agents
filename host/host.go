@@ -184,6 +184,9 @@ type entry struct {
 	// runs (start, change); eviction only stops a session whose opMu it
 	// can take, so it never stops one a Send is starting a turn in.
 	opMu sync.Mutex
+	// retryMu serializes Host.Retry per session (it cannot be opMu: start
+	// takes that). Taken first, before opMu or mu.
+	retryMu sync.Mutex
 
 	// Under mu: what turns cost before this Session object (from the
 	// registry), and how much of s.SpentUSD() is booked in the host Budget.
