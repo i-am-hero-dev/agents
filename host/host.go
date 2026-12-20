@@ -923,6 +923,13 @@ func (h *Host) startHeld(ctx context.Context, e *entry, do func(Session) error, 
 	return wasLive, err
 }
 
+// isDown reports whether Shutdown has begun.
+func (h *Host) isDown() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.shutdown
+}
+
 // wantTrim asks trimLoop to check MaxLive; it never waits.
 func (h *Host) wantTrim() {
 	if h.cfg.MaxLive <= 0 {

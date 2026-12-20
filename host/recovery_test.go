@@ -412,6 +412,7 @@ type keptFake struct {
 	*hosttest.Session
 	take      func() (bool, error)
 	takeOvers atomic.Int32
+	held      atomic.Bool // the keeper is attached: set by a true TakeOver, cleared by Detach
 }
 
 func (k *keptFake) Capabilities() agent.Capabilities {
@@ -421,12 +422,16 @@ func (k *keptFake) Capabilities() agent.Capabilities {
 }
 func (k *keptFake) TakeOver(context.Context) (bool, error) {
 	k.takeOvers.Add(1)
-	if k.take == nil {
-		return true, nil
+	took, err := true, error(nil)
+	if k.take != nil {
+		took, err = k.take()
 	}
-	return k.take()
+	if took {
+		k.held.Store(true)
+	}
+	return took, err
 }
-func (k *keptFake) Detach(context.Context) error { return nil }
+func (k *keptFake) Detach(context.Context) error { k.held.Store(false); return nil }
 
 func (k *keptFake) sent() int {
 	k.Lock()
@@ -1109,5 +1114,53 @@ func TestRetryLosesToPersonSend(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := k.sent(); n != 2 { // the first turn and the person's new one
 		t.Fatalf("messages: %d, want 2 (no self-check)", n)
+	}
+}
+
+// Retry on a host that is shut down: ErrShutdown, TakeOver never called.
+func TestRetryAfterShutdown(t *testing.T) {
+	ctx := context.Background()
+	k := &keptFake{Session: hosttest.New("a")}
+	h, _ := keptIntervention(t, k, host.Config{})
+	if err := h.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := k.takeOvers.Load()
+	k.take = nil // it would succeed
+	if err := h.Retry(ctx, "a"); !errors.Is(err, host.ErrShutdown) {
+		t.Fatalf("Retry: %v", err)
+	}
+	if n := k.takeOvers.Load() - base; n != 0 {
+		t.Fatalf("take-overs after shutdown: %d", n)
+	}
+	if k.held.Load() {
+		t.Fatal("the stopped host holds the keeper")
+	}
+}
+
+// Shutdown while Retry waits in TakeOver, which then attaches the agent:
+// Retry lets go of it, the stopped host does not hold it, no self-check.
+func TestRetryShutdownDuringTakeOver(t *testing.T) {
+	ctx := context.Background()
+	k := &keptFake{Session: hosttest.New("a")}
+	h, _ := keptIntervention(t, k, host.Config{})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	k.take = func() (bool, error) { close(entered); <-release; return true, nil }
+	errc := make(chan error, 1)
+	go func() { errc <- h.Retry(ctx, "a") }()
+	<-entered
+	if err := h.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-errc; !errors.Is(err, host.ErrShutdown) {
+		t.Fatalf("Retry: %v", err)
+	}
+	if k.held.Load() {
+		t.Fatal("the stopped host holds the keeper")
+	}
+	if n := k.sent(); n != 1 {
+		t.Fatalf("messages: %d, want 1 (no self-check)", n)
 	}
 }

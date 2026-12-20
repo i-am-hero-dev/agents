@@ -301,6 +301,9 @@ func (h *Host) recover(e *entry, why string) {
 // attempt is counted (so it becomes 1). If the start fails, the hold, the
 // attempt count and the record are put back as they were.
 func (h *Host) Retry(ctx context.Context, id string) error {
+	if h.isDown() {
+		return ErrShutdown
+	}
 	e, err := h.entry(id)
 	if err != nil {
 		return err
@@ -337,6 +340,17 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 				return h.liftHold(e, "retry: the turn had already ended")
 			}
 		} else {
+			// Shutdown may have detached the agent while TakeOver ran, and
+			// TakeOver then attached it again: under opMu (Shutdown's lock)
+			// look again, and let go of it if the host is down.
+			e.opMu.Lock()
+			if h.isDown() {
+				err := k.Detach(ctx)
+				e.opMu.Unlock()
+				return errors.Join(ErrShutdown, err)
+			}
+			e.opMu.Unlock()
+			h.wantTrim() // the agent may run past MaxLive now, as after a start
 			return h.liftHold(e, "retry: the kept agent is still running")
 		}
 	}
