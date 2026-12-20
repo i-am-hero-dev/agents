@@ -82,6 +82,13 @@ func TestStdinClosedAndDoubleEOF(t *testing.T) {
 	if _, _, err := c.Write(ctx, "w", "x"); !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), "stdin is closed") {
 		t.Fatalf("write after eof: %v", err)
 	}
+	seq, err := c.Lookup(ctx, "w")
+	if seq == 0 || !errors.Is(err, ErrRecorded) || !errors.Is(err, ErrFailed) {
+		t.Fatalf("failed lookup: %d %v", seq, err)
+	}
+	if _, err := c.Lookup(ctx, ""); err == nil {
+		t.Fatal("empty lookup accepted")
+	}
 	// A resend of the failed id gets the same failure, never an ack.
 	if _, dup, err := c.Write(ctx, "w", "x"); !errors.Is(err, ErrFailed) || !dup {
 		t.Fatalf("resend of a failed write: dup %v err %v", dup, err)
@@ -584,5 +591,84 @@ func TestLookupOldKeeper(t *testing.T) {
 	defer cancel()
 	if _, err := c.Lookup(ctx, "x"); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("old keeper: %v", err)
+	}
+}
+
+func TestLookupDeliveredAfterAttach(t *testing.T) {
+	dir, _ := start(t, nil)
+	first := attach(t, dir, 0)
+	seq := write(t, first, "message", "one")
+	next := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if got, err := next.Lookup(ctx, "message"); err != nil || got != seq {
+		t.Fatalf("lookup: %d %v", got, err)
+	}
+	if _, _, err := next.Write(ctx, "", "empty"); err == nil {
+		t.Fatal("empty write accepted")
+	}
+	ctx2, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := next.Lookup(ctx2, "other"); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+}
+
+// A failed lookup must not be interpreted as permission to send again.
+func TestLookupAmbiguousReplies(t *testing.T) {
+	for _, code := range []string{CodeUnrecorded, "unknown-result"} {
+		t.Run(code, func(t *testing.T) {
+			dir := fakeKeeper(t, func(_ net.Conn, enc *json.Encoder) {
+				_ = enc.Encode(message{T: "err", ID: "lookup-1", Code: code, Seq: 12})
+			})
+			c := attach(t, dir, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			seq, err := c.Lookup(ctx, "user")
+			if err == nil || errors.Is(err, ErrUnsupported) {
+				t.Fatalf("unexpected lookup: %v", err)
+			}
+			if code == CodeUnrecorded && (seq != 12 || !errors.Is(err, ErrUncertain)) {
+				t.Fatalf("unrecorded: %d %v", seq, err)
+			}
+		})
+	}
+}
+
+func TestLookupCancelledBeforeWrite(t *testing.T) {
+	// A controller waiting for the encoder can lose its connection or be
+	// cancelled. Neither case may leave a waiter behind.
+	c := &Conn{waiting: make(map[string]chan message), done: make(chan struct{}), wsem: make(chan struct{}, 1)}
+	c.wsem <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Lookup(ctx, "user"); !errors.Is(err, ErrCanceled) {
+		t.Fatal(err)
+	}
+	c.err = ErrFenced
+	close(c.done)
+	if _, err := c.Lookup(context.Background(), "user"); !errors.Is(err, ErrFenced) {
+		t.Fatal(err)
+	}
+	if len(c.waiting) != 0 {
+		t.Fatal("leaked lookup waiter")
+	}
+}
+
+func TestLookupNotedWrite(t *testing.T) {
+	dir, _ := start(t, nil)
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	seq, _, err := c.WriteNote(ctx, "request", "hello", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Lookup(ctx, "request")
+	if err != nil || got != seq {
+		t.Fatalf("lookup: %d %v", got, err)
+	}
+	if _, _, err := c.Signal(ctx, "invalid", "invalid"); err == nil || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("invalid signal: %v", err)
 	}
 }

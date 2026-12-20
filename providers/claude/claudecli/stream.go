@@ -55,6 +55,9 @@ type StreamEvent struct {
 	// same id as TaskEvent.TaskID.
 	AgentID string `json:"agent_id,omitempty"`
 
+	// UUID correlates a replayed user message with its stdin envelope.
+	UUID string `json:"uuid,omitempty"`
+
 	// IsReplay marks a user line that echoes a message the host wrote to
 	// stdin (--replay-user-messages). The CLI writes it when it takes the
 	// message into a turn.

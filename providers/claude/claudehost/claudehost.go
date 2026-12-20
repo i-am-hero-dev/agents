@@ -194,6 +194,8 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 	return s.started(err)
 }
 
+func (s *Session) KeeperID() string { return s.cs.KeeperID() }
+
 func (s *Session) SendCommand(ctx context.Context, cmd agent.Command) (agent.Outcome, error) {
 	if !s.kept {
 		return agent.Outcome{}, agent.ErrUnsupported

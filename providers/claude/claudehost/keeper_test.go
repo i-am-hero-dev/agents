@@ -55,6 +55,7 @@ type hostSetup struct {
 	// CrashKind, when set, crashes at the first event of that kind instead
 	// of at event number CrashAt.
 	CrashKind   agent.EventKind `json:"crash_kind,omitempty"`
+	LoseBoth    bool            `json:"lose_both,omitempty"`
 	BeforeAck   bool            `json:"before_ack,omitempty"`
 	InterruptID string          `json:"interrupt_id,omitempty"`
 	CommandID   string          `json:"command_id,omitempty"`
@@ -92,7 +93,7 @@ func (hs hostSetup) opener() host.Opener {
 		if hs.Docker != nil {
 			tr = *hs.Docker
 		}
-		return Open(Config{SessionConfig: client.SessionConfig{
+		session, err := Open(Config{SessionConfig: client.SessionConfig{
 			Config: client.Config{
 				Transport: tr, Model: "haiku", WorkDir: hs.WorkDir, Env: hs.Env,
 				PermissionMode: hs.mode(),
@@ -104,7 +105,33 @@ func (hs hostSetup) opener() host.Opener {
 			},
 			Committed: CommittedFrom(spec.Committed),
 		}, Counted: spec.Counted})
+		if err == nil && hs.InterruptID != "" && os.Getenv("AGENTS_TEST_HOST") != "" {
+			return &crashOnInterrupt{session, hs.Registry}, nil
+		}
+		return session, err
 	}
+}
+
+// Crash after the provider has written, before the host sees its reply.
+type crashOnInterrupt struct {
+	*Session
+	registry string
+}
+
+func (s *crashOnInterrupt) InterruptCommand(ctx context.Context, id, pin string) (agent.Outcome, error) {
+	reg, err := host.OpenRegistry(s.registry)
+	if err != nil {
+		return agent.Outcome{}, err
+	}
+	records, errs := reg.Load()
+	if len(errs) != 0 || len(records) != 1 || records[0].Recovery == nil || !records[0].Recovery.UserStop {
+		return agent.Outcome{}, errors.New("stop not persisted before interrupt")
+	}
+	out, err := s.Session.InterruptCommand(ctx, id, pin)
+	if err == nil && out.State == agent.Delivered {
+		os.Exit(3)
+	}
+	return out, err
 }
 
 func (hs hostSetup) mode() string {
@@ -182,8 +209,30 @@ func childHost() int {
 		return 2
 	}
 	info := struct{ ID string }{s.ID()}
+	if hs.LoseBoth {
+		pin, err := h.Attach(ctx, info.ID)
+		if err != nil || pin == "" {
+			t.Fatal("attach", err)
+		}
+		in, err := keeper.ReadInfo(filepath.Join(hs.KeeperDir, "1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(hs.Consumer, []byte(pin), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Kill(in.AgentPID, syscall.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.SendCommand(ctx, info.ID, host.Command{ID: hs.CommandID, Keeper: pin, Text: blockedPrompt()})
+		t.Fatal("first write returned before host kill", err)
+	}
 	if hs.CommandID != "" && !hs.BeforeAck {
-		_, err = h.SendCommand(ctx, info.ID, host.Command{ID: hs.CommandID, Text: hs.Prompt})
+		pin, attachErr := h.Attach(ctx, info.ID)
+		if attachErr != nil || pin == "" {
+			t.Fatal("attach", attachErr)
+		}
+		_, err = h.SendCommand(ctx, info.ID, host.Command{ID: hs.CommandID, Keeper: pin, Text: hs.Prompt})
 	} else {
 		err = h.Send(ctx, info.ID, hs.Prompt)
 	}
@@ -304,7 +353,7 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 	}
 	srv := fakeapi.Start(t, model)
 	t.Cleanup(func() {
-		if len(srv.Requests()) == 0 {
+		if !hs.LoseBoth && len(srv.Requests()) == 0 {
 			t.Error("claude never reached the fake API")
 		}
 	})
@@ -358,6 +407,12 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 			case <-time.After(20 * time.Millisecond):
 			}
 			if _, err := os.Stat(hs.Consumer); err != nil {
+				continue
+			}
+			if hs.LoseBoth {
+				if blockedInput(t, hs) {
+					break poll
+				}
 				continue
 			}
 			for _, c := range readConsumed(t, hs.Consumer) {
@@ -680,6 +735,89 @@ func checkCommandAfterKill(t *testing.T, before bool) {
 	if delivered != 1 {
 		t.Fatalf("successful stdin writes = %d, want 1", delivered)
 	}
+}
+
+func TestKeeper_FirstCommandLosesHostAndKeeper(t *testing.T) {
+	hs := keptRunOpt(t, func(s *hostSetup) { s.kill = true; s.BeforeAck = true; s.LoseBoth = true; s.CommandID = "first" })
+	pin, err := os.ReadFile(hs.Consumer)
+	if err != nil || len(pin) == 0 {
+		t.Fatalf("persisted identity: %v", err)
+	}
+	dir := filepath.Join(hs.KeeperDir, "1")
+	// The host died before the first ACK. Let the write complete, then
+	// lose the keeper too, as if the entire machine had gone away.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		records, err := keeper.ReadJournal(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasDelivery(records, hs.CommandID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first write never reached the agent")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := keeper.Attach(ctx, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = conn.Signal(ctx, "stop", keeper.SigKill); err != nil {
+		t.Fatal(err)
+	}
+	for conn.Err() == nil && ctx.Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	_ = conn.Close()
+	// Archive the old journal so a replacement has no command history.
+	if err := os.Rename(dir, dir+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	h := hs.open(t)
+	defer h.Shutdown(context.Background())
+	id := h.List()[0].Spec.ID
+	cmd := host.Command{ID: hs.CommandID, Keeper: string(pin), Text: blockedPrompt()}
+	check := func() {
+		t.Helper()
+		out, err := h.SendCommand(ctx, id, cmd)
+		if !errors.Is(err, agent.ErrKeeperChanged) || out.State != agent.Uncertain {
+			t.Fatalf("retry: %+v %v", out, err)
+		}
+	}
+	check()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("retry launched a replacement")
+	}
+	replacement, err := h.Attach(ctx, id)
+	if err != nil || replacement == cmd.Keeper {
+		t.Fatalf("new keeper: %q %v", replacement, err)
+	}
+	check()
+	records, err := keeper.ReadJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range records {
+		if r.ID == "caller:"+hs.CommandID {
+			t.Fatal("replacement wrote the command again")
+		}
+	}
+}
+
+func hasDelivery(records []keeper.Record, id string) bool {
+	for _, r := range records {
+		if r.Kind == keeper.KindDone && r.ID == "caller:"+id && r.Code == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func TestKeeper_InterruptCommandAfterCrash(t *testing.T) {

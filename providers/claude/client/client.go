@@ -279,15 +279,13 @@ type Client struct {
 	caughtUpOnce sync.Once
 	catchErr     error // set before caughtUp closes when the journal could not be read
 	unresolved   error // kept: writes whose outcome the journal never recorded
-	// In journal order, match user echoes to delivered input sequences.
-	// Both are reconstructed on replay, including committed events.
-	userInputs     []int64
-	acceptedInputs map[int64]bool
-	keeperID       string      // kept: KeeperID of the keeper, on every event with a Seq
-	priorCost      float64     // kept, under qmu: total_cost_usd of the last committed result
-	priorSent      bool        // under qmu: priorCost went out on an event
-	lineOut        func(Event) // lineLoop's ordered output (kept processes); read loop only
-	kept           bool        // the process is a LineSource: lineLoop publishes the replayable events
+	// Recent identified inputs, reconstructed on replay under turnMu.
+	inputs    []commandInput
+	keeperID  string      // kept: KeeperID of the keeper, on every event with a Seq
+	priorCost float64     // kept, under qmu: total_cost_usd of the last committed result
+	priorSent bool        // under qmu: priorCost went out on an event
+	lineOut   func(Event) // lineLoop's ordered output (kept processes); read loop only
+	kept      bool        // the process is a LineSource: lineLoop publishes the replayable events
 
 	// The read loop never blocks on a consumer: it appends to q and pump
 	// hands each event to OnEvent and to a waiting Query. An abandoned Query
@@ -876,6 +874,7 @@ func (c *Client) settle(st *keptState, id string, outcome PermissionEvent, seq i
 // earlier host's interrupt is noted.
 func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string, st *keptState) {
 	var p struct {
+		UUID    string `json:"uuid"`
 		Type    string `json:"type"`
 		Request struct {
 			Subtype string `json:"subtype"`
@@ -912,7 +911,12 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string
 		}
 	case "user":
 		c.turnMu.Lock()
-		c.userInputs = append(c.userInputs, seq)
+		if p.UUID != "" {
+			if len(c.inputs) == commandWindow {
+				c.inputs = c.inputs[1:]
+			}
+			c.inputs = append(c.inputs, commandInput{seq: seq, uuid: p.UUID})
+		}
 		steer := c.busy.Load()
 		if replayed {
 			c.sent++
@@ -1015,12 +1019,13 @@ func (c *Client) account(ev *claudecli.StreamEvent) Event {
 		// The CLI took a message: into the running turn when one is open,
 		// else as the start of a new turn.
 		steer := c.open
-		if len(c.userInputs) > 0 {
-			if c.acceptedInputs == nil {
-				c.acceptedInputs = make(map[int64]bool)
+		if ev.UUID != "" {
+			for i := len(c.inputs) - 1; i >= 0; i-- {
+				if c.inputs[i].uuid == ev.UUID {
+					c.inputs[i].accepted = true
+					break
+				}
 			}
-			c.acceptedInputs[c.userInputs[0]] = true
-			c.userInputs = c.userInputs[1:]
 		}
 		c.taken++
 		c.open, c.echoing = true, true
@@ -1158,6 +1163,7 @@ func (w *turnWaiter) wants(ev Event) bool {
 
 // userMessage is the stdin envelope for a user turn.
 type userMessage struct {
+	UUID    string          `json:"uuid,omitempty"`
 	Type    string          `json:"type"`
 	Message userMessageBody `json:"message"`
 }

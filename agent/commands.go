@@ -43,6 +43,8 @@ var (
 // Commands is optional. CommandOutcome must never launch an agent or wait
 // for a pending command to finish.
 type Commands interface {
+	// KeeperID identifies the current live keeper, or is empty if detached.
+	KeeperID() string
 	SendCommand(context.Context, Command) (Outcome, error)
 	InterruptCommand(ctx context.Context, id, expectedKeeper string) (Outcome, error)
 	CommandOutcome(context.Context, string) (Outcome, error)

@@ -10,6 +10,25 @@ import (
 	"github.com/i-am-hero-dev/agents/keeper"
 )
 
+// An older command still has its authoritative delivery record in the
+// keeper. Bound the additional echo evidence retained by this client.
+const commandWindow = 1024
+
+type commandInput struct {
+	seq      int64
+	uuid     string
+	accepted bool
+}
+
+// KeeperID identifies the live process without starting one.
+func (s *Session) KeeperID() string {
+	c := s.cur.Load()
+	if c == nil || isDone(c) {
+		return ""
+	}
+	return c.keeperID
+}
+
 func (c *Client) commandOutcome(ctx context.Context, id string) (agent.Outcome, error) {
 	out := agent.Outcome{Keeper: c.keeperID, State: agent.Uncertain}
 	w, ok := c.stdin.(commandWriter)
@@ -34,8 +53,11 @@ func (c *Client) commandOutcome(ctx context.Context, id string) (agent.Outcome, 
 	default:
 		out.State = agent.Delivered
 		c.turnMu.Lock()
-		if c.acceptedInputs[seq] {
-			out.State = agent.Accepted
+		for i := len(c.inputs) - 1; i >= 0; i-- {
+			if c.inputs[i].seq == seq && c.inputs[i].accepted {
+				out.State = agent.Accepted
+				break
+			}
 		}
 		c.turnMu.Unlock()
 	}

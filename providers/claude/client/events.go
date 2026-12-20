@@ -142,7 +142,12 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	if numbered != nil {
 		numbered(seq)
 	}
+	var uuid string
+	if id != "" {
+		uuid = NewSessionID()
+	}
 	if err := c.writeCommand(ctx, id, userMessage{
+		UUID:    uuid,
 		Type:    "user",
 		Message: userMessageBody{Role: "user", Content: content},
 	}, ""); err != nil {

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 
 	"github.com/i-am-hero-dev/agents/agent"
 )
@@ -24,8 +25,37 @@ func (h *Host) commands(sessionID, id string) (*entry, agent.Commands, error) {
 	return e, commands, nil
 }
 
+// Attach starts or reattaches a kept session without sending a user
+// message. Persist the returned identity with the command before its first
+// submission. Never replace the recorded identity when retrying.
+func (h *Host) Attach(ctx context.Context, sessionID string) (string, error) {
+	var id string
+	e, err := h.entry(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := e.s.(agent.Commands); !ok || !e.s.Capabilities().DurableCommandIDs {
+		return "", agent.ErrUnsupported
+	}
+	err = h.start(ctx, sessionID, func(s Session) error {
+		c, ok := s.(agent.Commands)
+		if !ok || !s.Capabilities().DurableCommandIDs {
+			return agent.ErrUnsupported
+		}
+		if err := s.Reacquire(ctx); err != nil {
+			return err
+		}
+		id = c.KeeperID()
+		if id == "" {
+			return agent.ErrKeeperChanged
+		}
+		return nil
+	}, false)
+	return id, err
+}
+
 // SendCommand sends text or rich parts once per ID within a keeper lifetime.
-// Persist Outcome.Keeper with the command and supply Command.Keeper on retry.
+// For crash-safe delivery use Attach and set Command.Keeper on every attempt.
 func (h *Host) SendCommand(ctx context.Context, sessionID string, cmd Command) (Outcome, error) {
 	e, c, err := h.commands(sessionID, cmd.ID)
 	if err != nil {
@@ -33,7 +63,13 @@ func (h *Host) SendCommand(ctx context.Context, sessionID string, cmd Command) (
 	}
 	var out Outcome
 	e.touch()
-	wasLive, err := h.startLocked(ctx, e, func(Session) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	// Reject a stale retry before makeRoom can evict a different session.
+	if cmd.Keeper != "" && (cmd.Keeper != c.KeeperID() || !live(e.s.State())) {
+		return Outcome{Keeper: c.KeeperID(), State: agent.Uncertain}, agent.ErrKeeperChanged
+	}
+	wasLive, err := h.startHeld(ctx, e, func(Session) error {
 		// A retry is a read of an old outcome. Only a new message can lift
 		// the recovery hold on this session.
 		var sendErr error
@@ -64,12 +100,40 @@ func (h *Host) InterruptCommand(ctx context.Context, sessionID, id string, expec
 	if len(expected) == 1 {
 		keeper = expected[0]
 	}
-	out, err := c.InterruptCommand(ctx, id, keeper)
-	if !out.Duplicate && out.State == agent.Delivered {
+	if !e.opMu.TryLock() {
+		return Outcome{}, agent.ErrCommandBusy
+	}
+	defer e.opMu.Unlock()
+	if keeper != "" && keeper != c.KeeperID() {
+		return Outcome{Keeper: c.KeeperID(), State: agent.Uncertain}, agent.ErrKeeperChanged
+	}
+	prior, err := c.CommandOutcome(ctx, id)
+	if err != nil || prior.State != agent.NotSeen {
+		prior.Duplicate = prior.Seq != 0
+		return prior, err
+	}
+	if err := e.waitApplied(ctx, e.s.Log().Last()); err != nil {
+		return Outcome{}, err
+	}
+	e.mu.Lock()
+	turn, previous := e.rec.Turn, e.rec.UserStop
+	e.rec.UserStop = e.rec.Active
+	e.mu.Unlock()
+	rollback := func() {
 		e.mu.Lock()
-		e.rec.UserStop = e.rec.Active
+		if e.rec.Turn == turn && e.rec.Active {
+			e.rec.UserStop = previous
+		}
 		e.mu.Unlock()
 		h.saved(e)
+	}
+	if err := h.save(e); err != nil {
+		rollback()
+		return Outcome{}, err
+	}
+	out, err := c.InterruptCommand(ctx, id, prior.Keeper)
+	if out.State == agent.NotSeen || out.State == agent.FailedCommand || errors.Is(err, agent.ErrCommandBusy) || errors.Is(err, agent.ErrKeeperChanged) {
+		rollback()
 	}
 	return out, err
 }
