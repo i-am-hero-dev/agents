@@ -262,3 +262,32 @@ func TestKeeperStartRefusesDirInUse(t *testing.T) {
 		t.Fatalf("%+v %v", l, err)
 	}
 }
+
+func TestKeeperLauncherChecksProcessIdentity(t *testing.T) {
+	k := kept(t, echoScript)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stopped := false
+	k.Launcher = func(ctx context.Context, spec KeeperLaunch) (StartedKeeper, error) {
+		if spec.Path != k.KeeperArgv[0] || spec.LogPath != k.Dir+".log" {
+			t.Fatalf("unexpected launch: %q %q", spec.Path, spec.LogPath)
+		}
+		started, err := startDetachedKeeper(ctx, spec)
+		if err != nil {
+			return StartedKeeper{}, err
+		}
+		stop := started.Stop
+		started.PID++
+		started.Stop = func(cleanup context.Context) error {
+			stopped = true
+			return stop(cleanup)
+		}
+		return started, nil
+	}
+	if _, err := k.Start(ctx, nil, CommandOpts{WorkDir: t.TempDir()}, Stdio{}); err == nil || !strings.Contains(err.Error(), "not the one started") {
+		t.Fatalf("expected wrong keeper identity, got %v", err)
+	}
+	if !stopped {
+		t.Fatal("failed startup did not stop its keeper")
+	}
+}

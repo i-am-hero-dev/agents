@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/i-am-hero-dev/agents/keeper"
@@ -24,7 +23,7 @@ import (
 // The keeper starts in a session of its own (setsid), so a signal to the
 // host's process group does not reach it; a service manager that kills the
 // host's whole cgroup (systemd's default KillMode) does. Run hosts that rely
-// on it with KillMode=process or start the keeper outside the unit.
+// on it outside that unit using Launcher.
 //
 // Its own diagnostics go to <Dir>.log, next to the directory.
 //
@@ -36,6 +35,8 @@ type Keeper struct {
 	// KeeperArgv is the argv that runs keeper.Main; the keeper flags and the
 	// agent's argv are appended to it.
 	KeeperArgv []string
+	// Launcher optionally starts the keeper in a scope or job owned by the service manager.
+	Launcher KeeperLauncher
 	// Env is added to the keeper's own environment (the agent gets the
 	// keeper's environment too).
 	Env []string
@@ -98,26 +99,14 @@ func (k Keeper) Start(ctx context.Context, args []string, opt CommandOpts, stdio
 	argv = append(argv, agent.Path)
 	argv = append(argv, agent.Args[1:]...)
 
-	cmd := exec.Command(k.KeeperArgv[0], argv...)
-	cmd.Env = agent.Env
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
+	env := agent.Env
+	if env == nil {
+		env = os.Environ()
 	}
-	cmd.Env = append(cmd.Env, k.Env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // not in our group: our death does not reach it
-	// Its own complaints go to a file: a pipe to this host would break
-	// (SIGPIPE) when the host dies.
-	logf, err := os.OpenFile(k.Dir+".log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("transport: keeper log: %w", err)
+	launch := k.Launcher
+	if launch == nil {
+		launch = startDetachedKeeper
 	}
-	defer logf.Close()
-	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("transport: start keeper: %w", err)
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }() // reap it if it ends while we live
 
 	to := k.StartTimeout
 	if to == 0 {
@@ -125,27 +114,34 @@ func (k Keeper) Start(ctx context.Context, args []string, opt CommandOpts, stdio
 	}
 	rctx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
+	started, err := launch(rctx, KeeperLaunch{
+		Path: k.KeeperArgv[0], Args: argv, Env: append(env, k.Env...), LogPath: k.Dir + ".log",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("transport: start keeper: %w", err)
+	}
+	if started.PID <= 0 || started.Stop == nil {
+		return nil, abortKeeper(ctx, started, errors.New("transport: launcher must return keeper PID and stop"))
+	}
 	ready := make(chan error, 1)
 	go func() {
 		in, err := keeper.WaitReady(rctx, k.Dir)
-		if err == nil && in.KeeperPID != cmd.Process.Pid {
-			err = fmt.Errorf("transport: %s is served by keeper pid %d, not the one started (%d)", k.Dir, in.KeeperPID, cmd.Process.Pid)
+		if err == nil && in.KeeperPID != started.PID {
+			err = fmt.Errorf("transport: %s is served by keeper pid %d, not the one started (%d)", k.Dir, in.KeeperPID, started.PID)
 		}
 		ready <- err
 	}()
 	select {
 	case err := <-ready:
 		if err != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM) // the keeper then ends its agent
-			return nil, err
+			return nil, abortKeeper(ctx, started, err)
 		}
-	case err := <-exited:
+	case err := <-started.Exited:
 		return nil, fmt.Errorf("transport: keeper ended before it was ready: %v", err)
 	}
-	p, err := Reattach(ctx, k.Dir, 0)
+	p, err := Reattach(rctx, k.Dir, 0)
 	if err != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		return nil, err
+		return nil, abortKeeper(ctx, started, err)
 	}
 	return p, nil
 }
