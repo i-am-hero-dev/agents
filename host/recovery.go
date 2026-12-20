@@ -361,19 +361,17 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	msg := h.recoveryMessage(r.Clone())
 	r.SelfCheck = msg
 	e.mu.Unlock()
-	rollback := func() {
-		e.mu.Lock()
-		e.rec.Intervention, e.rec.Failed, e.rec.Attempts, e.rec.SelfCheck = prev.Intervention, prev.Failed, prev.Attempts, prev.SelfCheck
-		e.mu.Unlock()
+	if testAfterLift != nil {
+		testAfterLift()
 	}
 	if err := h.save(e); err != nil {
-		rollback()
+		e.restoreIfUntouched(prev)
 		return err
 	}
 	e.s.Log().Append(Event{Kind: agent.EventRecovered, Text: msg})
 	wasLive, err := h.startHeld(ctx, e, func(s Session) error { return s.Send(ctx, msg) }, true)
 	if err != nil {
-		rollback()
+		e.restoreIfUntouched(prev)
 		h.saved(e)
 	} else if wasLive {
 		h.wantTrim()
@@ -400,33 +398,46 @@ func (h *Host) liftIfSame(ctx context.Context, e *entry, k agent.Keeper, startHo
 	}
 	e.mu.Lock()
 	now := e.rec.Intervention + "\x00" + e.rec.Failed
-	same := now == startHold && e.rec.Turn == startTurn
-	e.mu.Unlock()
 	if now == "\x00" {
+		e.mu.Unlock()
 		return nil // already lifted (the replayed journal began a turn): nothing to lift
 	}
-	if !same {
+	if now != startHold || e.rec.Turn != startTurn {
+		e.mu.Unlock()
 		return fmt.Errorf("host: %s: nothing to retry", e.spec.ID)
 	}
-	h.wantTrim() // the agent may run past MaxLive now, as after a start
-	return h.liftHold(e, note)
-}
-
-// liftHold clears the hold and saves; a failed save puts the hold back.
-func (h *Host) liftHold(e *entry, note string) error {
-	e.mu.Lock()
-	prevI, prevF := e.rec.Intervention, e.rec.Failed
+	// Compare and clear in one critical section: the watcher (no opMu) must
+	// not slip a newer turn's hold in between.
+	prev := e.rec
 	e.rec.Intervention, e.rec.Failed = "", ""
 	e.mu.Unlock()
+	if testAfterLift != nil {
+		testAfterLift()
+	}
+	h.wantTrim() // the agent may run past MaxLive now, as after a start
 	if err := h.save(e); err != nil {
-		e.mu.Lock()
-		e.rec.Intervention, e.rec.Failed = prevI, prevF
-		e.mu.Unlock()
+		e.restoreIfUntouched(prev)
 		return err
 	}
 	e.s.Log().Append(Event{Kind: EventOther, Text: note})
 	return nil
 }
+
+// restoreIfUntouched puts back the hold, attempts and self-check of prev
+// after a failed save or start, but only if the record is still exactly as
+// we left it (no hold, same turn). If the watcher wrote a newer state
+// meanwhile, that state stays.
+func (e *entry) restoreIfUntouched(prev agent.Recovery) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.rec.Intervention != "" || e.rec.Failed != "" || e.rec.Turn != prev.Turn {
+		return
+	}
+	e.rec.Intervention, e.rec.Failed, e.rec.Attempts, e.rec.SelfCheck = prev.Intervention, prev.Failed, prev.Attempts, prev.SelfCheck
+}
+
+// testAfterLift runs after a hold is cleared, before it is saved.
+var testAfterLift func()
 
 // Interrupt stops the session's running turn on a person's behalf: if its
 // process is lost before the turn ends, the turn is not resumed.
