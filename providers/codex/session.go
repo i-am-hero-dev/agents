@@ -1,0 +1,408 @@
+// Package codex implements agent.Session over the local Codex app-server.
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/agent"
+)
+
+const Version = "0.179.0"
+
+var (
+	// ErrNoRollout identifies a thread with no saved conversation. The caller
+	// may explicitly create a new conversation after inspecting its state.
+	ErrNoRollout  = errors.New("codex: thread has no saved rollout")
+	ErrHistoryGap = errors.New("codex: events may have been lost while disconnected")
+	ErrClosed     = errors.New("codex: session closed")
+)
+
+type Config struct {
+	ID             string
+	Socket         string
+	Cwd            string
+	ThreadID       string
+	Model          string
+	ApprovalPolicy string
+	Sandbox        string
+}
+
+type Session struct {
+	config Config
+	log    *agent.EventLog
+
+	ops           sync.Mutex
+	mu            sync.Mutex
+	rpc           *rpc
+	state         agent.State
+	threadID      string
+	turnID        string
+	turnText      string
+	textItems     map[string]bool
+	pending       map[string]*approval
+	approvalOrder []string
+}
+
+var _ agent.Session = (*Session)(nil)
+
+func Open(config Config) (*Session, error) {
+	if config.ID == "" || !filepath.IsAbs(config.Socket) || !filepath.IsAbs(config.Cwd) {
+		return nil, errors.New("codex: ID and absolute socket and workspace paths are required")
+	}
+	if cwd, err := filepath.EvalSymlinks(config.Cwd); err == nil {
+		config.Cwd = cwd
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return &Session{
+		config: config, log: agent.NewEventLog(0, 0), state: agent.StateIdle,
+		threadID: config.ThreadID, pending: make(map[string]*approval), textItems: make(map[string]bool),
+	}, nil
+}
+
+func (s *Session) ID() string { return s.config.ID }
+func (s *Session) Capabilities() agent.Capabilities {
+	return agent.Capabilities{Resume: true, Steer: true, Approvals: true, Images: true}
+}
+func (s *Session) Log() *agent.EventLog { return s.log }
+func (s *Session) Events(ctx context.Context, after int64) (<-chan agent.Event, error) {
+	return s.log.Follow(ctx, after)
+}
+func (s *Session) State() agent.State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+func (s *Session) ThreadID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.threadID
+}
+
+// Attach starts a thread or resumes Config.ThreadID on the app-server.
+func (s *Session) Attach(ctx context.Context) error {
+	s.ops.Lock()
+	defer s.ops.Unlock()
+	return s.attach(ctx)
+}
+
+func (s *Session) attach(ctx context.Context) error {
+	s.mu.Lock()
+	state, current, id := s.state, s.rpc, s.threadID
+	s.mu.Unlock()
+	if state == agent.StateClosed {
+		return ErrClosed
+	}
+	if current != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	conn, err := dialSocket(ctx, s.config.Socket)
+	if err != nil {
+		return fmt.Errorf("codex: connect: %w", err)
+	}
+	s.mu.Lock()
+	c := newRPC(conn, s.handle, s.disconnected)
+	s.rpc = c
+	s.mu.Unlock()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = conn.Close()
+			<-c.done
+		}
+	}()
+	if err = c.call(ctx, "initialize", map[string]any{
+		"clientInfo":   map[string]string{"name": "agents", "version": Version},
+		"capabilities": map[string]bool{"experimentalApi": true},
+	}, nil); err != nil {
+		return err
+	}
+	if err = c.write(ctx, map[string]string{"method": "initialized"}); err != nil {
+		return err
+	}
+	method, params := "thread/start", map[string]any{"cwd": s.config.Cwd}
+	if id != "" {
+		method = "thread/resume"
+		params = map[string]any{"threadId": id}
+	} else {
+		if s.config.Model != "" {
+			params["model"] = s.config.Model
+		}
+		if s.config.ApprovalPolicy != "" {
+			params["approvalPolicy"] = s.config.ApprovalPolicy
+		}
+		if s.config.Sandbox != "" {
+			params["sandbox"] = s.config.Sandbox
+		}
+	}
+	err = c.call(ctx, method, params, func(raw json.RawMessage) error {
+		var response struct {
+			Thread struct {
+				ID     string
+				Cwd    string
+				Status struct{ Type string }
+				Turns  []turn
+			}
+		}
+		if err := json.Unmarshal(raw, &response); err != nil {
+			return err
+		}
+		thread := response.Thread
+		if thread.ID == "" || (id != "" && thread.ID != id) {
+			return errors.New("codex: unexpected thread ID")
+		}
+		if thread.Cwd != "" && filepath.Clean(thread.Cwd) != filepath.Clean(s.config.Cwd) {
+			return errors.New("codex: thread workspace differs from configured workspace")
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.state, s.threadID = agent.StateLive, thread.ID
+		s.turnID = ""
+		s.turnText = ""
+		clear(s.textItems)
+		for _, t := range thread.Turns {
+			if t.Status == "inProgress" {
+				s.state, s.turnID = agent.StateBusy, t.ID
+			}
+		}
+		if thread.Status.Type == "active" {
+			s.state = agent.StateBusy
+		}
+		if id != "" {
+			s.log.Append(agent.Event{Kind: agent.EventOther, Err: ErrHistoryGap.Error(), Raw: raw})
+		}
+		s.log.Append(agent.Event{Kind: agent.EventStarted, Resumed: id != ""})
+		return nil
+	})
+	if err != nil {
+		var rpcErr *rpcError
+		if id != "" && errors.As(err, &rpcErr) && rpcErr.Code == -32600 &&
+			strings.HasPrefix(rpcErr.Message, "no rollout found for thread id ") {
+			return fmt.Errorf("%w: %s", ErrNoRollout, id)
+		}
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func (s *Session) Send(ctx context.Context, text string) error {
+	return s.SendParts(ctx, []agent.Part{{Text: text}})
+}
+
+func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
+	input, text, err := convertParts(parts)
+	if err != nil {
+		return err
+	}
+	s.ops.Lock()
+	defer s.ops.Unlock()
+	if err := s.attach(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	c, threadID, turnID, state := s.rpc, s.threadID, s.turnID, s.state
+	s.mu.Unlock()
+	if c == nil {
+		return errors.New("codex: disconnected before send")
+	}
+	method := "turn/start"
+	params := map[string]any{"threadId": threadID, "input": input}
+	if state == agent.StateBusy {
+		if turnID == "" {
+			return errors.New("codex: active turn ID unavailable")
+		}
+		method, params["expectedTurnId"] = "turn/steer", turnID
+	}
+	s.log.Append(agent.Event{Kind: agent.EventSent, Text: text})
+	return c.call(ctx, method, params, func(raw json.RawMessage) error {
+		var response struct {
+			Turn   turn
+			TurnID string
+		}
+		if err := json.Unmarshal(raw, &response); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if method == "turn/start" {
+			if response.Turn.ID == "" {
+				return errors.New("codex: turn/start omitted turn ID")
+			}
+			s.turnID, s.state = response.Turn.ID, agent.StateBusy
+		}
+		s.log.Append(agent.Event{Kind: agent.EventAccepted, Text: text, Steer: method == "turn/steer"})
+		return nil
+	})
+}
+
+func (s *Session) Interrupt(ctx context.Context) error {
+	s.ops.Lock()
+	defer s.ops.Unlock()
+	s.mu.Lock()
+	c, threadID, turnID, state := s.rpc, s.threadID, s.turnID, s.state
+	s.mu.Unlock()
+	if state == agent.StateClosed {
+		return ErrClosed
+	}
+	if state != agent.StateBusy {
+		return nil
+	}
+	if c == nil || turnID == "" {
+		return errors.New("codex: active turn unavailable")
+	}
+	return s.interrupt(ctx, c, threadID, turnID)
+}
+
+// A newly accepted turn may become interruptible just after the RPC
+// acknowledgment; a completed turn may send its terminal event just after
+// the same error. Retry only the explicit rejection for this same turn.
+func (s *Session) interrupt(ctx context.Context, c *rpc, threadID, turnID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	params := map[string]string{"threadId": threadID, "turnId": turnID}
+	for {
+		err := c.call(ctx, "turn/interrupt", params, nil)
+		var rejected *rpcError
+		if !errors.As(err, &rejected) || rejected.Code != -32600 || rejected.Message != "no active turn to interrupt" {
+			return err
+		}
+		s.mu.Lock()
+		sameTurn := s.rpc == c && s.turnID == turnID
+		s.mu.Unlock()
+		if !sameTurn {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-tick.C:
+		}
+	}
+}
+
+// Detach closes only the client connection, so another host can attach to
+// the same daemon and thread. It revokes this Session's approval controls.
+func (s *Session) Detach() {
+	s.ops.Lock()
+	defer s.ops.Unlock()
+	s.disconnect(agent.StateIdle)
+}
+
+func (s *Session) disconnect(state agent.State) {
+	s.mu.Lock()
+	c := s.rpc
+	s.rpc = nil
+	s.state = state
+	s.turnID = ""
+	s.turnText = ""
+	clear(s.textItems)
+	clear(s.pending)
+	s.approvalOrder = nil
+	s.mu.Unlock()
+	if c != nil {
+		_ = c.s.Close()
+		<-c.done
+	}
+}
+
+func (s *Session) disconnected(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rpc == nil {
+		return
+	}
+	s.rpc = nil
+	s.turnID = ""
+	s.turnText = ""
+	clear(s.textItems)
+	clear(s.pending)
+	s.approvalOrder = nil
+	s.state = agent.StateIdle
+	s.log.Append(agent.Event{Kind: agent.EventExited, Err: err.Error()})
+}
+
+func (s *Session) Stop(ctx context.Context) error {
+	s.ops.Lock()
+	defer s.ops.Unlock()
+	return s.stop(ctx)
+}
+
+func (s *Session) stop(ctx context.Context) error {
+	s.mu.Lock()
+	c, id, turnID, state := s.rpc, s.threadID, s.turnID, s.state
+	s.mu.Unlock()
+	if state == agent.StateClosed {
+		return ErrClosed
+	}
+	if c == nil {
+		return nil
+	}
+	params := map[string]string{"threadId": id}
+	if state == agent.StateBusy {
+		if turnID == "" {
+			return errors.New("codex: active turn ID unavailable")
+		}
+		eventsCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		events, err := s.Events(eventsCtx, s.log.Last())
+		if err != nil {
+			return err
+		}
+		if err := s.interrupt(ctx, c, id, turnID); err != nil {
+			return err
+		}
+		for s.State() == agent.StateBusy {
+			select {
+			case _, open := <-events:
+				if !open {
+					return errors.New("codex: event stream closed awaiting interruption")
+				}
+			case <-eventsCtx.Done():
+				return eventsCtx.Err()
+			}
+		}
+	}
+	if err := c.call(ctx, "thread/unsubscribe", params, nil); err != nil {
+		return err
+	}
+	s.disconnect(agent.StateIdle)
+	s.log.Append(agent.Event{Kind: agent.EventStopped})
+	s.log.Append(agent.Event{Kind: agent.EventExited})
+	return nil
+}
+
+func (s *Session) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.ops.Lock()
+	defer s.ops.Unlock()
+	err := s.stop(ctx)
+	s.disconnect(agent.StateClosed)
+	s.log.Close()
+	if errors.Is(err, ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func (s *Session) SetModel(context.Context, string) error          { return agent.ErrUnsupported }
+func (s *Session) SetPermissionMode(context.Context, string) error { return agent.ErrUnsupported }
+func (s *Session) Compact(context.Context) error                   { return agent.ErrUnsupported }
+func (s *Session) StopTask(context.Context, string) error          { return agent.ErrUnsupported }
+func (s *Session) Release(context.Context) error                   { return agent.ErrUnsupported }
+func (s *Session) Reacquire(context.Context) error                 { return agent.ErrUnsupported }
+func (s *Session) Tasks() []agent.Task                             { return nil }
+func (s *Session) SpentUSD() float64                               { return 0 }
