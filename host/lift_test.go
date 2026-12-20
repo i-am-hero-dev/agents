@@ -2,9 +2,11 @@ package host
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // keeperLog is a log-only session whose TakeOver succeeds (agent still runs).
@@ -90,5 +92,68 @@ func TestLiftRollbackLeavesNewerHold(t *testing.T) {
 		if !newer && (turn != 1 || hold != "lost") {
 			t.Fatalf("hold not restored: turn %d, %q", turn, hold)
 		}
+	}
+}
+
+type uncertainSend struct {
+	*logOnly
+	accepted func(string)
+}
+
+var errDeliveryUnknown = errors.New("delivery unknown")
+
+func (s uncertainSend) Send(_ context.Context, msg string) error {
+	// The provider has failed, but the echo reaches the watcher before rollback.
+	defer s.accepted(msg)
+	return errDeliveryUnknown
+}
+
+func TestRetryAcceptedDespiteStartError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var e *entry
+	h, err := New(Config{Open: func(spec Spec) (Session, error) {
+		s := newLogOnly(spec.ID)
+		return uncertainSend{s, func(msg string) {
+			s.Log().Append(Event{Kind: EventAccepted, Text: msg})
+			if err := e.waitApplied(ctx, s.Log().Last()); err != nil {
+				t.Error(err)
+			}
+		}}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	if _, err := h.Create(Spec{ID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err = h.entry("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.rec.Turn, e.rec.Intervention, e.rec.Attempts, e.rec.Active = 1, "lost", 3, true
+	e.mu.Unlock()
+	if err := h.Retry(ctx, "a"); !errors.Is(err, errDeliveryUnknown) {
+		t.Fatalf("Retry: %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if r := e.rec; r.Turn != 1 || r.Attempts != 1 || r.SelfCheck != "" || r.Intervention != "" || r.Failed != "" || !r.Active {
+		t.Fatalf("accepted self-check rolled back: %+v", r)
+	}
+}
+
+func TestRestorePreservesChangedAttempts(t *testing.T) {
+	e := &entry{}
+	e.rec.Failed = "lost"
+	prev := e.rec
+	e.rec.Failed = ""
+	staged := e.rec
+	e.rec.Attempts++
+	e.restoreIfUntouched(prev, staged)
+	if e.rec.Attempts != 1 || e.rec.Failed != "" {
+		t.Fatalf("changed attempts rolled back: %+v", e.rec)
 	}
 }

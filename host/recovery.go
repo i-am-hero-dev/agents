@@ -360,18 +360,19 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	r.Attempts = 1
 	msg := h.recoveryMessage(r.Clone())
 	r.SelfCheck = msg
+	staged := *r
 	e.mu.Unlock()
 	if testAfterLift != nil {
 		testAfterLift()
 	}
 	if err := h.save(e); err != nil {
-		e.restoreIfUntouched(prev)
+		e.restoreIfUntouched(prev, staged)
 		return err
 	}
 	e.s.Log().Append(Event{Kind: agent.EventRecovered, Text: msg})
 	wasLive, err := h.startHeld(ctx, e, func(s Session) error { return s.Send(ctx, msg) }, true)
 	if err != nil {
-		e.restoreIfUntouched(prev)
+		e.restoreIfUntouched(prev, staged)
 		h.saved(e)
 	} else if wasLive {
 		h.wantTrim()
@@ -410,13 +411,14 @@ func (h *Host) liftIfSame(ctx context.Context, e *entry, k agent.Keeper, startHo
 	// not slip a newer turn's hold in between.
 	prev := e.rec
 	e.rec.Intervention, e.rec.Failed = "", ""
+	staged := e.rec
 	e.mu.Unlock()
 	if testAfterLift != nil {
 		testAfterLift()
 	}
 	h.wantTrim() // the agent may run past MaxLive now, as after a start
 	if err := h.save(e); err != nil {
-		e.restoreIfUntouched(prev)
+		e.restoreIfUntouched(prev, staged)
 		return err
 	}
 	e.s.Log().Append(Event{Kind: EventOther, Text: note})
@@ -425,12 +427,12 @@ func (h *Host) liftIfSame(ctx context.Context, e *entry, k agent.Keeper, startHo
 
 // restoreIfUntouched puts back the hold, attempts and self-check of prev
 // after a failed save or start, but only if the record is still exactly as
-// we left it (no hold, same turn). If the watcher wrote a newer state
-// meanwhile, that state stays.
-func (e *entry) restoreIfUntouched(prev agent.Recovery) {
+// we left it. Accepting a self-check clears its text without changing Turn.
+func (e *entry) restoreIfUntouched(prev, staged agent.Recovery) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.rec.Intervention != "" || e.rec.Failed != "" || e.rec.Turn != prev.Turn {
+	if r := e.rec; r.Turn != staged.Turn || r.Intervention != staged.Intervention || r.Failed != staged.Failed ||
+		r.Attempts != staged.Attempts || r.SelfCheck != staged.SelfCheck {
 		return
 	}
 	e.rec.Intervention, e.rec.Failed, e.rec.Attempts, e.rec.SelfCheck = prev.Intervention, prev.Failed, prev.Attempts, prev.SelfCheck
