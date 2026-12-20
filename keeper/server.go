@@ -657,6 +657,8 @@ func (k *keeper) command(ctl *ctlConn, r request) (m message, o *outcome, dup bo
 	}
 	var rec Record
 	switch r.Op {
+	case "lookup":
+		// The ownership check below also applies to reads.
 	case "write":
 		rec = Record{Kind: KindIn, Line: r.Line, Note: r.Note}
 	case "eof":
@@ -675,6 +677,9 @@ func (k *keeper) command(ctl *ctlConn, r request) (m message, o *outcome, dup bo
 	defer k.mu.Unlock()
 	if r.Epoch != k.epoch || k.ctl != ctl {
 		return message{T: "err", ID: r.ID, Code: CodeFenced}, nil, false
+	}
+	if r.Op == "lookup" && k.cmds[r.ID] == nil {
+		return message{T: "ack", ID: r.ID}, nil, false
 	}
 	if prev, ok := k.cmds[r.ID]; ok {
 		return message{}, prev, true // the same outcome again, once it is known

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/internal/commandid"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 )
@@ -131,6 +132,16 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 
+	// A duplicate has no new journal event. Return before reserving a
+	// message number or changing the busy state.
+	id := commandid.From(ctx)
+	if w, ok := c.stdin.(commandWriter); ok && id != "" {
+		seq, err := w.LookupCommand(ctx, id)
+		if err != nil || seq != 0 {
+			return err
+		}
+	}
+
 	c.turnMu.Lock()
 	steer := c.busy.Load()
 	c.sent++
@@ -142,10 +153,10 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	if numbered != nil {
 		numbered(seq)
 	}
-	if err := c.writeLine(userMessage{
+	if err := c.writeCommand(ctx, id, userMessage{
 		Type:    "user",
 		Message: userMessageBody{Role: "user", Content: content},
-	}); err != nil {
+	}, ""); err != nil {
 		if errors.Is(err, keeper.ErrUncertain) {
 			// The keeper may have taken it: count it as sent (the CLI's echo
 			// will say; EventSent comes from the journal if it landed), and

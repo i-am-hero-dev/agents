@@ -224,6 +224,13 @@ func (k *Conn) WriteNote(ctx context.Context, id, line, note string) (int64, boo
 	return k.do(ctx, request{Op: "write", ID: id, Line: line, Note: note})
 }
 
+// Lookup waits for a known command's original result without executing it.
+// A zero sequence and nil error mean the keeper has never seen the ID.
+func (k *Conn) Lookup(ctx context.Context, id string) (int64, error) {
+	seq, _, err := k.do(ctx, request{Op: "lookup", ID: id})
+	return seq, err
+}
+
 // EOF closes the agent's stdin.
 func (k *Conn) EOF(ctx context.Context, id string) (int64, bool, error) {
 	return k.do(ctx, request{Op: "eof", ID: id})

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/internal/commandid"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/providers/claude/sessions"
@@ -295,7 +296,8 @@ func (s *Session) sendWith(ctx context.Context, send func(*Client) error) error 
 		return err
 	}
 	if err := send(c); err != nil {
-		if !isDone(c) {
+		// A replacement keeper has no record of the first attempt.
+		if commandid.From(ctx) != "" || !isDone(c) {
 			return err
 		}
 		// The process died between the check and the write: once more.

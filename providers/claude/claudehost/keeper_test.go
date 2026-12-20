@@ -54,6 +54,7 @@ type hostSetup struct {
 	// CrashKind, when set, crashes at the first event of that kind instead
 	// of at event number CrashAt.
 	CrashKind agent.EventKind `json:"crash_kind,omitempty"`
+	CommandID string          `json:"command_id,omitempty"`
 	Prompt    string          `json:"prompt"`
 	// Mode is the permission mode (default bypassPermissions).
 	Mode string `json:"mode,omitempty"`
@@ -178,7 +179,7 @@ func childHost() int {
 		return 2
 	}
 	info := struct{ ID string }{s.ID()}
-	if err := h.Send(ctx, info.ID, hs.Prompt); err != nil {
+	if err := h.Send(host.WithCommandID(ctx, hs.CommandID), info.ID, hs.Prompt); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
@@ -530,6 +531,52 @@ func copyRegistry(t *testing.T, from, to string) {
 		if err := os.WriteFile(filepath.Join(to, e.Name()), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestKeeper_CommandAfterHostKill(t *testing.T) {
+	hs := keptRunOpt(t, func(s *hostSetup) {
+		s.kill = true
+		s.CommandID = "message-1"
+	})
+	h := hs.open(t)
+	defer h.Shutdown(context.Background())
+	sessions := h.List()
+	if len(sessions) != 1 {
+		t.Fatalf("sessions: %v", sessions)
+	}
+	id := sessions[0].Spec.ID
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := h.Send(host.WithCommandID(ctx, hs.CommandID), id, hs.Prompt); err != nil {
+		t.Fatal(err)
+	}
+	dirs, err := filepath.Glob(filepath.Join(hs.KeeperDir, "*", "journal.jsonl"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("expected one keeper journal, got %v (%v)", dirs, err)
+	}
+	records, err := keeper.ReadJournal(filepath.Dir(dirs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seq int64
+	delivered := 0
+	for _, r := range records {
+		if r.Kind == keeper.KindIn && strings.Contains(r.Line, hs.Prompt) {
+			if r.ID != "caller:"+hs.CommandID {
+				t.Fatalf("unexpected journal ID %q", r.ID)
+			}
+			if seq != 0 {
+				t.Fatal("prompt written twice")
+			}
+			seq = r.Seq
+		}
+		if r.Kind == keeper.KindDone && seq != 0 && r.Ref == seq && r.Code == "" {
+			delivered++
+		}
+	}
+	if delivered != 1 {
+		t.Fatalf("successful stdin writes = %d, want 1", delivered)
 	}
 }
 

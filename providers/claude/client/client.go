@@ -1159,6 +1159,15 @@ func (c *Client) writeLine(v any) error { return c.writeLineNote(v, "") }
 // writeLineNote writes v, with note journaled beside it when stdin is a
 // keeper's (a note is never sent to the agent).
 func (c *Client) writeLineNote(v any, note string) error {
+	return c.writeCommand(context.Background(), "", v, note)
+}
+
+type commandWriter interface {
+	LookupCommand(context.Context, string) (int64, error)
+	WriteCommand(context.Context, string, []byte) (int, error)
+}
+
+func (c *Client) writeCommand(ctx context.Context, id string, v any, note string) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
@@ -1166,7 +1175,9 @@ func (c *Client) writeLineNote(v any, note string) error {
 	b = append(b, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if nw, ok := c.stdin.(interface {
+	if w, ok := c.stdin.(commandWriter); ok && id != "" {
+		_, err = w.WriteCommand(ctx, id, b)
+	} else if nw, ok := c.stdin.(interface {
 		WriteNote([]byte, string) (int, error)
 	}); ok && note != "" {
 		_, err = nw.WriteNote(b, note)

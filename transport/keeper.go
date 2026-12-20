@@ -292,13 +292,26 @@ func (w keeperStdin) Write(b []byte) (int, error) { return w.WriteNote(b, "") }
 // WriteNote writes like Write and journals note with the line (never sent
 // to the agent).
 func (w keeperStdin) WriteNote(b []byte, note string) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	return w.write(ctx, w.p.newID(), b, note)
+}
+
+// Caller IDs cannot collide with the numeric epoch-counter IDs.
+func (w keeperStdin) LookupCommand(ctx context.Context, id string) (int64, error) {
+	return w.p.conn.Lookup(ctx, "caller:"+id)
+}
+
+func (w keeperStdin) WriteCommand(ctx context.Context, id string, b []byte) (int, error) {
+	return w.write(ctx, "caller:"+id, b, "")
+}
+
+func (w keeperStdin) write(ctx context.Context, id string, b []byte, note string) (int, error) {
 	line := b
 	if n := len(line); n > 0 && line[n-1] == '\n' {
 		line = line[:n-1]
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if _, _, err := w.p.conn.WriteNote(ctx, w.p.newID(), string(line), note); err != nil {
+	if _, _, err := w.p.conn.WriteNote(ctx, id, string(line), note); err != nil {
 		return 0, err
 	}
 	return len(b), nil
