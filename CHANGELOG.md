@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Kept sessions reject mounts that expose the keeper directory. AppleSandbox reports keeping a session as unsupported.
+- When no agent is attached and another holder owns the session lock, Stop and Remove now return an error instead of nil.
 
 ## [0.0.3] - 2026-12-20
 
