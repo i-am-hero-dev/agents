@@ -146,3 +146,57 @@ func TestGapMakesRecoveryIncomplete(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// An incomplete lost turn goes to a person even when a self-check is
+// pending.
+func TestIncompleteBeatsPendingSelfCheck(t *testing.T) {
+	h, err := New(Config{Open: func(s Spec) (Session, error) { return newLogOnly(s.ID), nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, _ := h.Create(Spec{ID: "a"})
+	e := h.sessions["a"]
+	e.mu.Lock()
+	e.rec.Active, e.rec.Incomplete, e.rec.SelfCheck = true, true, "check it"
+	e.mu.Unlock()
+	h.recover(e, "lost")
+	r := e.recovery()
+	if !strings.Contains(r.Intervention, "incomplete") || r.SelfCheck != "" {
+		t.Fatalf("recovery: %+v", r)
+	}
+	if !hasKind(s, 0, agent.EventIntervention) || hasKind(s, 0, agent.EventRecovered) {
+		t.Fatal("not an intervention")
+	}
+}
+
+// A person's new turn drops what an earlier (gapped) turn left behind.
+func TestNewTurnClearsStaleState(t *testing.T) {
+	h, err := New(Config{Open: func(s Spec) (Session, error) { return newLogOnly(s.ID), nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, _ := h.Create(Spec{ID: "a"})
+	e := h.sessions["a"]
+	e.mu.Lock()
+	e.rec.Active, e.rec.Incomplete, e.rec.UserStop = true, true, true
+	e.rec.Blockers = []Approval{{ID: "p1", Tool: "Bash"}}
+	e.rec.InFlight = &agent.ToolCall{ID: "t1", Name: "Bash"}
+	e.mu.Unlock()
+	s.Log().Append(Event{Kind: EventAccepted, Text: "next"})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		r := e.recovery()
+		if r.Turn == 1 {
+			if len(r.Blockers) != 0 || r.InFlight != nil || r.Incomplete || r.UserStop {
+				t.Fatalf("stale state kept: %+v", r)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

@@ -406,22 +406,50 @@ func TestRecoverDisabledAndFailedStart(t *testing.T) {
 	waitEvent(t, s2, agent.EventRecovered, 1, nil)
 }
 
-// keptFake is a fake whose agent outlives the host connection.
+// keptFake is a kept fake: its agent outlives the host connection. take
+// answers TakeOver (nil: the agent runs); takeOvers counts the calls.
 type keptFake struct {
 	*hosttest.Session
-	takeOvers chan struct{}
+	take      func() (bool, error)
+	takeOvers atomic.Int32
 }
 
+func (k *keptFake) Capabilities() agent.Capabilities {
+	c := k.Session.Capabilities()
+	c.Keep = true
+	return c
+}
 func (k *keptFake) TakeOver(context.Context) (bool, error) {
-	k.takeOvers <- struct{}{}
-	return true, nil
+	k.takeOvers.Add(1)
+	if k.take == nil {
+		return true, nil
+	}
+	return k.take()
 }
 func (k *keptFake) Detach(context.Context) error { return nil }
+
+func (k *keptFake) sent() int {
+	k.Lock()
+	defer k.Unlock()
+	return len(k.Messages)
+}
+
+// waitCount waits until n() reaches want.
+func waitCount(t *testing.T, what string, n func() int, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for n() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: never reached %d", what, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 // Only the connection to a kept agent ended during a turn: the host takes
 // it over again and resumes nothing.
 func TestReattachOnDetachedExit(t *testing.T) {
-	k := &keptFake{Session: hosttest.New("a"), takeOvers: make(chan struct{}, 1)}
+	k := &keptFake{Session: hosttest.New("a")}
 	h, _ := host.New(host.Config{Open: func(host.Spec) (agent.Session, error) { return k, nil }})
 	defer h.Shutdown(context.Background())
 	s, _ := h.Create(host.Spec{ID: "a"})
@@ -431,11 +459,7 @@ func TestReattachOnDetachedExit(t *testing.T) {
 	waitEvent(t, s, agent.EventAccepted, 1, nil)
 	time.Sleep(20 * time.Millisecond)
 	s.Log().Append(agent.Event{Kind: agent.EventExited, Detached: true})
-	select {
-	case <-k.takeOvers:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no take-over after a detached exit")
-	}
+	waitCount(t, "take-overs", func() int { return int(k.takeOvers.Load()) }, 1)
 	time.Sleep(50 * time.Millisecond)
 	evs, _ := s.Log().Since(0)
 	for _, e := range evs {
@@ -865,27 +889,84 @@ func TestReplayedEventsIgnored(t *testing.T) {
 	waitEvent(t, s, agent.EventRecovered, 1, nil)
 }
 
-// keptGone is a kept fake whose agent is no longer running at take-over.
-type keptGone struct{ *hosttest.Session }
-
-func (k keptGone) Capabilities() agent.Capabilities {
-	c := k.Session.Capabilities()
-	c.Keep = true
-	return c
+// A kept session whose take-over after a detached exit finds no agent goes
+// to intervention and nothing is sent; Retry then resumes it.
+func TestKeptDetachedGoneIsIntervention(t *testing.T) {
+	ctx := context.Background()
+	k := &keptFake{Session: hosttest.New("a"), take: func() (bool, error) { return false, nil }}
+	h, _ := host.New(host.Config{Open: func(host.Spec) (agent.Session, error) { return k, nil }})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	s.Log().Append(agent.Event{Kind: agent.EventExited, Detached: true})
+	e := waitEvent(t, s, agent.EventIntervention, 1, nil)
+	if !strings.Contains(e.Text, "Retry resumes it") {
+		t.Fatalf("intervention text: %q", e.Text)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := k.sent(); n != 1 {
+		t.Fatalf("a kept session was resumed on its own: %d messages", n)
+	}
+	if err := h.Retry(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	waitCount(t, "messages", k.sent, 2)
 }
-func (k keptGone) TakeOver(context.Context) (bool, error) { return false, nil }
-func (k keptGone) Detach(context.Context) error           { return nil }
 
-// A kept record that was mid-turn whose keeper is gone at take-over is a
-// lost turn: it is resumed.
+// A take-over that fails also goes to intervention; once the agent is
+// reachable, Retry lifts the hold and sends nothing.
+func TestKeptTakeOverErrorThenRetry(t *testing.T) {
+	ctx := context.Background()
+	var reachable atomic.Bool
+	k := &keptFake{Session: hosttest.New("a")}
+	k.take = func() (bool, error) {
+		if reachable.Load() {
+			return true, nil
+		}
+		return false, errors.New("socket busy")
+	}
+	h, _ := host.New(host.Config{Open: func(host.Spec) (agent.Session, error) { return k, nil }})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	s.Log().Append(agent.Event{Kind: agent.EventExited, Detached: true})
+	waitEvent(t, s, agent.EventIntervention, 1, nil)
+	if err := h.Retry(ctx, "a"); err == nil {
+		t.Fatal("Retry went on although the take-over failed")
+	}
+	reachable.Store(true)
+	if err := h.Retry(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range h.List() {
+		if info.State == agent.StateIntervention {
+			t.Fatalf("the hold is still on: %+v", info)
+		}
+	}
+	if n := k.sent(); n != 1 {
+		t.Fatalf("Retry sent a message to a running agent: %d", n)
+	}
+}
+
+// A kept record that was mid-turn at startup, with no agent at take-over,
+// goes to intervention (nothing is resumed).
 func TestKeptAgentGoneAtTakeOver(t *testing.T) {
 	ctx := context.Background()
 	reg, dir := newReg(t)
+	open := func(f *fakes) func(host.Spec) (agent.Session, error) {
+		return func(spec host.Spec) (agent.Session, error) {
+			s, _ := f.open(spec)
+			return &keptFake{Session: s.(*hosttest.Session), take: func() (bool, error) { return false, nil }}, nil
+		}
+	}
 	var f1 fakes
-	h1, _ := host.New(host.Config{Registry: reg, Open: func(spec host.Spec) (agent.Session, error) {
-		s, _ := f1.open(spec)
-		return keptGone{s.(*hosttest.Session)}, nil
-	}})
+	h1, _ := host.New(host.Config{Registry: reg, Open: open(&f1)})
 	defer h1.Shutdown(ctx)
 	s1, _ := h1.Create(host.Spec{ID: "a"})
 	if err := h1.Send(ctx, "a", "hang Bash x"); err != nil {
@@ -895,11 +976,11 @@ func TestKeptAgentGoneAtTakeOver(t *testing.T) {
 	waitRecord(t, reg, "a", func(r host.Record) bool { return r.Kept && r.Recovery != nil && r.Recovery.InFlight != nil })
 	reg2, _ := copyReg(t, dir)
 	var f2 fakes
-	h2, _ := host.New(host.Config{Registry: reg2, Open: func(spec host.Spec) (agent.Session, error) {
-		s, _ := f2.open(spec)
-		return keptGone{s.(*hosttest.Session)}, nil
-	}})
+	h2, _ := host.New(host.Config{Registry: reg2, Open: open(&f2)})
 	defer h2.Shutdown(ctx)
 	s2, _ := h2.Get("a")
-	waitEvent(t, s2, agent.EventRecovered, 1, nil)
+	waitEvent(t, s2, agent.EventIntervention, 1, nil)
+	if n := len(f2.get("a").Messages); n != 0 {
+		t.Fatalf("a kept turn was resumed at startup: %d messages", n)
+	}
 }

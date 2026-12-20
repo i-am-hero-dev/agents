@@ -184,100 +184,6 @@ func TestCommitAfterShutdown(t *testing.T) {
 	}
 }
 
-// A runtime re-attach that finds the agent gone waits for the replay the
-// take-over appended: a turn that ended there gets no self-check.
-func TestReattachWaitsForReplay(t *testing.T) {
-	reg, _ := testReg(t)
-	var fk *keeperFake
-	h, err := New(Config{Registry: reg, Open: func(s Spec) (Session, error) {
-		fk = &keeperFake{logOnly: newLogOnly(s.ID), take: func(l *logOnly) (bool, error) {
-			l.log.Append(Event{Kind: EventTurnEnd})
-			return false, nil
-		}}
-		return fk, nil
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Shutdown(context.Background())
-	s, _ := h.Create(Spec{ID: "a"})
-	s.Log().Append(Event{Kind: EventAccepted, Text: "go"})
-	waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.Active })
-	defer slowObserve(60 * time.Millisecond)()
-	s.Log().Append(Event{Kind: EventExited, Detached: true})
-	time.Sleep(400 * time.Millisecond)
-	if hasKind(fk, 0, agent.EventRecovered) || hasKind(fk, 0, agent.EventIntervention) {
-		t.Fatal("a turn that ended in the replay was recovered")
-	}
-}
-
-// At startup a watcher that cannot apply the replay in time defers: the
-// saved self-check stays, nothing is recovered, the event says why.
-func TestStartupDefersWhenReplayNotApplied(t *testing.T) {
-	reg, dir := testReg(t)
-	h1, err := New(Config{Registry: reg, RecoveryMessage: func(agent.Recovery) string { return "check it" },
-		Open: func(s Spec) (Session, error) { return &keeperFake{logOnly: newLogOnly(s.ID)}, nil }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, _ := h1.Create(Spec{ID: "a"})
-	s.Log().Append(Event{Kind: EventAccepted, Text: "go"})
-	s.Log().Append(Event{Kind: EventExited, Err: "killed"})
-	waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.SelfCheck != "" })
-
-	gate := make(chan struct{})
-	testBeforeObserve = func(ev Event) {
-		if ev.Kind == EventTurnEnd {
-			<-gate
-		}
-	}
-	old := settleWait
-	settleWait = 50 * time.Millisecond
-	defer func() { testBeforeObserve, settleWait = nil, old }()
-	var fk *keeperFake
-	reg2 := copyRegistry(t, dir)
-	after := loadRec(t, reg2, "a").NextSeq - 1
-	h2, err := New(Config{Registry: reg2, Open: func(s Spec) (Session, error) {
-		fk = &keeperFake{logOnly: newLogOnly(s.ID), take: func(l *logOnly) (bool, error) {
-			l.log.Append(Event{Kind: EventTurnEnd})
-			return false, nil
-		}}
-		return fk, nil
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h2.Shutdown(context.Background())
-	defer close(gate)
-	if got := h2.sessions["a"].recovery().SelfCheck; got != "check it" {
-		t.Fatalf("self-check cleared before the replay was applied: %q", got)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if hasKind(fk, after, agent.EventRecovered) || hasKind(fk, after, agent.EventIntervention) {
-		t.Fatal("recovered on a half-applied replay")
-	}
-	evs, err := fk.Log().Since(after)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, ev := range evs {
-		found = found || ev.Kind == EventOther && strings.HasPrefix(ev.Text, "recovery deferred")
-	}
-	if !found {
-		t.Fatal("no deferred event")
-	}
-	if len(h2.LoadErrors()) == 0 {
-		t.Fatal("no load error")
-	}
-}
-
-// slowObserve makes the watcher lag behind the log.
-func slowObserve(d time.Duration) func() {
-	testBeforeObserve = func(Event) { time.Sleep(d) }
-	return func() { testBeforeObserve = nil }
-}
-
 // kept record of a session mid-turn, from a first host.
 func keptMidTurn(t *testing.T) string {
 	t.Helper()
@@ -294,37 +200,9 @@ func keptMidTurn(t *testing.T) string {
 	return dir
 }
 
-// The journal tail that ends the turn is applied before New decides: a
-// gone keeper whose turn ended gets no self-check.
-func TestTakeOverTailAppliedBeforeDecision(t *testing.T) {
-	dir := keptMidTurn(t)
-	defer slowObserve(40 * time.Millisecond)()
-	var fk *keeperFake
-	reg := copyRegistry(t, dir)
-	after := loadRec(t, reg, "a").NextSeq - 1
-	h, err := New(Config{Registry: reg, Open: func(s Spec) (Session, error) {
-		fk = &keeperFake{logOnly: newLogOnly(s.ID), take: func(l *logOnly) (bool, error) {
-			l.log.Append(Event{Kind: EventAccepted, Text: "again"})
-			l.log.Append(Event{Kind: EventText, Text: "done"})
-			l.log.Append(Event{Kind: EventTurnEnd})
-			return false, nil
-		}}
-		return fk, nil
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Shutdown(context.Background())
-	time.Sleep(100 * time.Millisecond)
-	if hasKind(fk, after, agent.EventRecovered) || hasKind(fk, after, agent.EventIntervention) {
-		t.Fatal("an ended turn was recovered")
-	}
-}
-
 // An approval open in the tail, then the exit: a person decides.
 func TestTakeOverTailApprovalIsIntervention(t *testing.T) {
 	dir := keptMidTurn(t)
-	defer slowObserve(40 * time.Millisecond)()
 	var fk *keeperFake
 	reg := copyRegistry(t, dir)
 	after := loadRec(t, reg, "a").NextSeq - 1
@@ -353,7 +231,7 @@ func TestTakeOverTailApprovalIsIntervention(t *testing.T) {
 	}
 }
 
-// The self-check is saved with its attempt; a second host that sees it
+// The self-check a Retry sent is saved with its attempt; a second host that sees it
 // accepted continues the turn instead of counting a new one.
 func TestSelfCheckPersistedAcrossHosts(t *testing.T) {
 	reg, dir := testReg(t)
@@ -363,15 +241,20 @@ func TestSelfCheckPersistedAcrossHosts(t *testing.T) {
 		Open: func(s Spec) (Session, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			s1 = &keeperFake{logOnly: newLogOnly(s.ID)}
+			s1 = &keeperFake{logOnly: newLogOnly(s.ID), take: func(*logOnly) (bool, error) { return false, nil }}
 			return s1, nil
 		}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h1.Shutdown(context.Background())
 	s, _ := h1.Create(Spec{ID: "a"})
 	s.Log().Append(Event{Kind: EventAccepted, Text: "go"})
 	s.Log().Append(Event{Kind: EventExited, Err: "killed"})
+	waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.Intervention != "" })
+	if err := h1.Retry(context.Background(), "a"); err != nil { // no agent runs: the self-check is sent
+		t.Fatal(err)
+	}
 	r := waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.SelfCheck != "" })
 	if r.Recovery.Attempts != 1 || r.Recovery.SelfCheck != "check it" || r.Recovery.Turn != 1 {
 		t.Fatalf("decision not saved with its self-check: %+v", r.Recovery)
@@ -386,7 +269,12 @@ func TestSelfCheckPersistedAcrossHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h2.Shutdown(context.Background())
-	got := h2.sessions["a"].recovery()
+	var got agent.Recovery
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if got = h2.sessions["a"].recovery(); got.SelfCheck == "" {
+			break
+		}
+	}
 	if got.Attempts != 1 || got.Turn != 1 || got.SelfCheck != "" {
 		t.Fatalf("the accepted self-check was taken as a person's turn: %+v", got)
 	}

@@ -236,7 +236,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, errors.New("host: Config.Open is required")
 	}
 	h := &Host{cfg: cfg, sessions: map[string]*entry{}, quit: make(chan struct{}), trimSig: make(chan struct{}, 1), startSem: make(chan struct{}, 1)}
-	var lost, goneKept []*entry
+	var lost []*entry
 	if cfg.Registry != nil {
 		recs, errs := cfg.Registry.Load()
 		h.loadErrs = errs
@@ -261,7 +261,6 @@ func New(cfg Config) (*Host, error) {
 			if rec.Recovery != nil {
 				e.rec = rec.Recovery.Clone()
 			}
-			loaded := e.rec.Clone()
 			if !kept {
 				e.rec.SelfCheck = "" // its process went with the old host
 			}
@@ -283,23 +282,15 @@ func New(cfg Config) (*Host, error) {
 					took, err := k.TakeOver(context.Background())
 					if err != nil {
 						h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: %w", rec.Spec.ID, err))
-					} else {
-						// The journal tail is in the log; decide only once
-						// the watcher has applied all of it, else defer.
-						if !h.settledAfterTakeOver(e) {
-							h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: the journal was not applied, recovery deferred", rec.Spec.ID))
-						} else if !took {
-							goneKept = append(goneKept, e) // no keeper runs: the turn is lost
-							e.mu.Lock()
-							if e.rec.SelfCheck == loaded.SelfCheck && e.rec.Attempts == loaded.Attempts {
-								e.rec.SelfCheck = "" // nobody decided since the record: it never arrived
-							}
-							e.mu.Unlock()
-						}
 					}
 					e.mu.Lock()
 					e.progress()
 					e.mu.Unlock()
+					// No agent runs, or it could not be reached: a person
+					// decides (a no-op unless a turn was active).
+					if !took && !errors.Is(err, agent.ErrHeld) {
+						h.recover(e, "the kept agent is gone or could not be taken over")
+					}
 				}
 			}
 			if len(rec.Pending) > 0 {
@@ -317,9 +308,6 @@ func New(cfg Config) (*Host, error) {
 	}
 	for _, e := range lost {
 		h.recover(e, "the host restarted during the turn")
-	}
-	for _, e := range goneKept {
-		h.recover(e, "the kept agent is gone") // a no-op if its exit already did
 	}
 	if cfg.StallAfter > 0 {
 		h.loop.Add(1)
@@ -436,26 +424,6 @@ func (h *Host) Commit(id string, seq int64) error {
 
 // CommitWait is how long Commit waits for the watcher to handle the event.
 const CommitWait = 10 * time.Second
-
-// settleWait bounds settledAfterTakeOver (a var so tests can shorten it).
-var settleWait = CommitWait
-
-// settledAfterTakeOver waits until the watcher applied the whole log (the
-// journal tail a take-over appended). If it did not in time, recovery must
-// not decide on a half-applied turn: it says so in the log and reports
-// false, and the next host start or a Retry decides.
-func (h *Host) settledAfterTakeOver(e *entry) bool {
-	ctx, cancel := h.quitCtx()
-	defer cancel()
-	ctx, cancel2 := context.WithTimeout(ctx, settleWait)
-	defer cancel2()
-	err := e.waitApplied(ctx, e.s.Log().Last())
-	if err == nil {
-		return true
-	}
-	e.s.Log().Append(Event{Kind: EventOther, Text: "recovery deferred: the replay was not applied", Err: err.Error()})
-	return false
-}
 
 // CommitContext is Commit with the wait for the watcher bounded by ctx; on
 // ctx's end nothing is saved and its error is returned. It never waits for

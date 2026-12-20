@@ -12,20 +12,28 @@ import (
 // Recovery: what the host does when a session's agent process is lost
 // during a turn.
 //
-//   - re-attach: the agent runs on behind its keeper (Capabilities.Keep);
-//     the next host takes it over and nothing is retried.
-//   - cold resume: the process is gone. If the turn waited on a person (an
-//     approval, a question, a user stop), the session enters intervention
-//     and nothing runs; its old approval is closed, and a retry makes the
-//     agent ask again under a new id. Otherwise the conversation is resumed
-//     with a self-check message (Config.RecoveryMessage), at most
-//     MaxRecoveries times per turn; after that the session is failed.
+// The rule: a kept session (Capabilities.Keep: the agent runs behind a
+// keeper and outlives the host) is NEVER resumed automatically. If its turn
+// may be lost or its state is in doubt (the process exited, a take-over
+// found no agent or failed), it goes to intervention and a person calls
+// Host.Retry: Retry first takes the agent over, and if one runs it only
+// lifts the hold; if none runs it sends the self-check message.
+//
+// An ordinary session (one host, one process, the watcher sees every event)
+// is recovered by itself:
+//
+//   - If the turn waited on a person (an approval, a question, a user stop),
+//     or its state is Incomplete (the watcher skipped events), the session
+//     enters intervention and nothing runs; the old approval is closed, and
+//     a retry makes the agent ask again under a new id.
+//   - Otherwise the conversation is resumed with a self-check message
+//     (Config.RecoveryMessage), at most MaxRecoveries times per turn; after
+//     that the session is failed.
 //
 // What counts as "waited on a person": an approval event (EventApproval).
 // claudehost reports a question (AskUserQuestion) as an approval, so it is
 // covered. There is no event for a wait on a secret: a provider that waits
-// on a secret must report it as an approval to be treated as person-blocked;
-// otherwise its lost turn is resumed with the self-check message.
+// on a secret must report it as an approval to be treated as person-blocked.
 //
 // The turn's state (agent.Recovery) is saved in the registry before
 // anything is resumed, so the count holds across host restarts. If that
@@ -37,20 +45,18 @@ import (
 //
 // A deliberate stop (EventStopped then EventExited: Release, Remove, Close,
 // idle, a person's Stop) that ends no turn clears Active: nothing is
-// recovered after it. A stop by Host.Shutdown keeps Active (a restart of the
-// host in the middle of a turn is what recovery is for), and the next host
-// resumes the turn.
+// recovered after it. A stop by Host.Shutdown keeps Active, and the next
+// host recovers the turn (a kept one goes to intervention).
 //
-// A turn waits on a person while any approval is open (Recovery.Blockers),
-// not only the last one. Only the self-check message the host sent (the
-// exact text) continues the turn; any other accepted message begins a new
-// one and a pending self-check is forgotten.
+// A turn waits on a person while any approval is open (Recovery.Blockers).
+// Only the self-check message the host sent (the exact text) continues the
+// turn; any other accepted message begins a new one, resets the turn's
+// state and forgets a pending self-check.
 //
 // Kept sessions: events whose Source is at or before Spec.Committed of the
 // same keeper are not counted again (a journal replay after a take-over),
 // except approvals, which come again on purpose; an EventExited from a
-// keeper other than the one last seen is ignored. Known limit: a replay of
-// an older keeper's non-exit events is not told from a new one's.
+// keeper other than the one last seen is ignored.
 
 // DefaultMaxRecoveries is MaxRecoveries when Config leaves it 0.
 const DefaultMaxRecoveries = 3
@@ -84,10 +90,11 @@ func (e *entry) track(ev Event) (save, lost bool) {
 			if r.SelfCheck != "" && ev.Text == r.SelfCheck {
 				r.SelfCheck = "" // the self-check message: the same turn
 			} else {
-				r.SelfCheck = "" // a person's message: a turn of its own
+				// A person's message: a turn of its own, observed from its start.
 				r.Turn++
 				r.Attempts = 0
-				r.Incomplete = false // this turn's state is observed from its start
+				r.SelfCheck, r.Incomplete, r.UserStop = "", false, false
+				r.Blockers, r.InFlight = nil, nil
 			}
 		}
 		r.Active, r.UserStop, r.Intervention, r.Failed = true, false, "", ""
@@ -202,9 +209,10 @@ func (e *entry) recovery() agent.Recovery {
 // recover decides what a lost turn gets (see the package comment above),
 // saves that decision, then acts on it: why says how the process was lost.
 func (h *Host) recover(e *entry, why string) {
+	kept := e.s.Capabilities().Keep // before e.mu: the session may call back under its own locks
 	e.mu.Lock()
 	r := &e.rec
-	if !r.Active || r.Intervention != "" || r.Failed != "" || r.SelfCheck != "" {
+	if !r.Active || r.Intervention != "" || r.Failed != "" || (r.SelfCheck != "" && !kept && !r.Incomplete) {
 		e.mu.Unlock() // already decided (an exit and a take-over both report it)
 		return
 	}
@@ -222,6 +230,9 @@ func (h *Host) recover(e *entry, why string) {
 	case r.UserStop:
 		r.Intervention = why + " after a person stopped the turn"
 		kind = agent.EventIntervention
+	case kept:
+		r.Intervention = why + "; a kept agent is not resumed automatically, Retry resumes it"
+		kind = agent.EventIntervention
 	case r.Attempts >= h.maxRecoveries():
 		r.Failed = fmt.Sprintf("%s; gave up after %d recoveries of this turn", why, r.Attempts)
 		kind = agent.EventIntervention
@@ -230,6 +241,9 @@ func (h *Host) recover(e *entry, why string) {
 		msg = h.recoveryMessage(r.Clone())
 		r.SelfCheck = msg
 		kind = agent.EventRecovered
+	}
+	if r.Intervention != "" {
+		r.SelfCheck = ""
 	}
 	text := r.Intervention + r.Failed
 	e.mu.Unlock()
@@ -279,7 +293,8 @@ func (h *Host) recover(e *entry, why string) {
 	}()
 }
 
-// Retry is a person's go-ahead for a session in intervention (or failed):
+// Retry is a person's go-ahead for a session in intervention (or failed).
+// For a kept session whose agent still runs it only lifts the hold; else
 // the conversation is resumed with the self-check message, and anything
 // the agent needs approved it asks for again, under a new id. A person's
 // go-ahead is a fresh start for the cap: Attempts is reset to 0 before this
@@ -291,11 +306,30 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 		return err
 	}
 	e.mu.Lock()
-	r := &e.rec
-	if r.Intervention == "" && r.Failed == "" {
-		e.mu.Unlock()
+	held := e.rec.Intervention != "" || e.rec.Failed != ""
+	e.mu.Unlock()
+	if !held {
 		return fmt.Errorf("host: %s: nothing to retry", id)
 	}
+	if k, ok := e.s.(agent.Keeper); ok && e.s.Capabilities().Keep {
+		// A kept agent may still run: take it over, and only lift the hold.
+		took, err := k.TakeOver(ctx)
+		if err != nil {
+			return err
+		}
+		if took {
+			e.mu.Lock()
+			e.rec.Intervention, e.rec.Failed = "", ""
+			e.mu.Unlock()
+			if err := h.save(e); err != nil {
+				return err
+			}
+			e.s.Log().Append(Event{Kind: EventOther, Text: "retry: the kept agent is still running"})
+			return nil
+		}
+	}
+	e.mu.Lock()
+	r := &e.rec
 	prev := *r
 	r.Intervention, r.Failed = "", ""
 	r.Attempts = 1
@@ -383,9 +417,9 @@ func (h *Host) checkStall(e *entry, now time.Time) {
 
 // reattach takes a kept agent over again after only the host's connection
 // to it ended (EventExited.Detached) during a turn, unless the host is
-// stopping it: the turn goes on, nothing is retried. If the take-over fails
-// (not because another host holds the session) or finds no agent, the turn
-// is treated as lost.
+// stopping it: the turn goes on, nothing is retried. If the take-over finds
+// no agent or fails (not because another host holds the session) the turn
+// goes to intervention, a person decides (Retry).
 func (h *Host) reattach(e *entry) {
 	e.mu.Lock()
 	want := e.rec.Active && !e.stopping
@@ -402,17 +436,14 @@ func (h *Host) reattach(e *entry) {
 		ctx, cancel := h.quitCtx()
 		defer cancel()
 		took, err := k.TakeOver(ctx)
-		switch {
-		case err != nil:
+		if took && err == nil {
+			return
+		}
+		if err != nil {
 			e.s.Log().Append(Event{Kind: EventOther, Text: "re-attach failed", Err: err.Error()})
-			if !errors.Is(err, agent.ErrHeld) && ctx.Err() == nil {
-				h.recover(e, "the kept agent could not be taken over again")
-			}
-		case !took && ctx.Err() == nil:
-			// The replay the take-over appended must be applied first.
-			if h.settledAfterTakeOver(e) {
-				h.recover(e, "the kept agent is gone")
-			}
+		}
+		if !errors.Is(err, agent.ErrHeld) && ctx.Err() == nil {
+			h.recover(e, "the kept agent could not be taken over again")
 		}
 	}()
 }
