@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,7 +28,29 @@ import (
 // otherwise its lost turn is resumed with the self-check message.
 //
 // The turn's state (agent.Recovery) is saved in the registry before
-// anything is resumed, so the count holds across host restarts.
+// anything is resumed, so the count holds across host restarts. If that
+// save fails nothing is resumed: the turn is failed in memory (a Retry may
+// try again). A resume that cannot start for a definite reason (a spend
+// cap, a provider error) fails the turn; one cut short by Shutdown or by
+// ErrTooManyLive leaves the saved decision as it is, so the next host (or
+// a Retry) recovers it.
+//
+// A deliberate stop (EventStopped then EventExited: Release, Remove, Close,
+// idle, a person's Stop) that ends no turn clears Active: nothing is
+// recovered after it. A stop by Host.Shutdown keeps Active (a restart of the
+// host in the middle of a turn is what recovery is for), and the next host
+// resumes the turn.
+//
+// A turn waits on a person while any approval is open (Recovery.Blockers),
+// not only the last one. Only the self-check message the host sent (the
+// exact text) continues the turn; any other accepted message begins a new
+// one and a pending self-check is forgotten.
+//
+// Kept sessions: events whose Source is at or before Spec.Committed of the
+// same keeper are not counted again (a journal replay after a take-over),
+// except approvals, which come again on purpose; an EventExited from a
+// keeper other than the one last seen is ignored. Known limit: a replay of
+// an older keeper's non-exit events is not told from a new one's.
 
 // DefaultMaxRecoveries is MaxRecoveries when Config leaves it 0.
 const DefaultMaxRecoveries = 3
@@ -52,12 +75,16 @@ func (e *entry) track(ev Event) (save, lost bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	r := &e.rec
+	if e.replayed(ev) {
+		return false, false
+	}
 	switch ev.Kind {
 	case EventAccepted:
 		if !ev.Steer {
-			if e.recovering {
+			if e.recovering && ev.Text == e.recoveringMsg {
 				e.recovering = false // the self-check message: the same turn
 			} else {
+				e.recovering = false // a person's message: a turn of its own
 				r.Turn++
 				r.Attempts = 0
 			}
@@ -83,23 +110,45 @@ func (e *entry) track(ev Event) (save, lost bool) {
 	case EventApproval:
 		if r.Active && ev.Approval != nil {
 			a := *ev.Approval
-			r.Blocker = &a
+			if i := blockerIndex(r.Blockers, a.ID); i >= 0 {
+				r.Blockers[i] = a
+			} else {
+				r.Blockers = append(r.Blockers, a)
+			}
 		}
 	case EventApprovalDone:
 		// Cancelled is no decision (the process went, or the turn was
-		// interrupted and ends next): the turn still waited on a person.
-		if ev.Approval != nil && r.Blocker != nil && r.Blocker.ID == ev.Approval.ID && ev.Approval.Outcome != "cancelled" {
-			r.Blocker = nil
-			e.progress()
+		// interrupted and ends next): the turn still waited on a person,
+		// unless a sub-agent asked (it is gone, the main turn is not held).
+		if ev.Approval != nil {
+			if i := blockerIndex(r.Blockers, ev.Approval.ID); i >= 0 {
+				cancelled := ev.Approval.Outcome == "cancelled"
+				if !cancelled || r.Blockers[i].AgentID != "" || ev.Approval.AgentID != "" {
+					r.Blockers = append(r.Blockers[:i:i], r.Blockers[i+1:]...)
+					if len(r.Blockers) == 0 {
+						r.Blockers = nil
+					}
+					if !cancelled {
+						e.progress()
+					}
+				}
+			}
 		}
 	case EventTurnEnd:
-		r.Active, r.InFlight, r.Blocker, r.UserStop = false, nil, nil, false
+		r.Active, r.InFlight, r.Blockers, r.UserStop = false, nil, nil, false
 		e.stalled = false
 	case EventStopped:
 		e.stopping = true
 	case EventStarted:
 		e.stopping = false
 	case EventExited:
+		if e.stopping && !e.hostStop && !ev.Detached && r.Active {
+			// Stopped on purpose with no turn end: not a loss, nothing to
+			// recover (Host.Shutdown is the exception, see above).
+			r.Active, r.InFlight, r.Blockers, r.UserStop = false, nil, nil, false
+			e.stopping = false
+			return true, false
+		}
 		lost = r.Active && !e.stopping && !ev.Detached && r.Intervention == "" && r.Failed == ""
 		if !ev.Detached {
 			e.stopping = false // reattach reads it for a detached exit
@@ -107,6 +156,33 @@ func (e *entry) track(ev Event) (save, lost bool) {
 		return lost, lost
 	}
 	return false, false
+}
+
+func blockerIndex(bs []Approval, id string) int {
+	for i := range bs {
+		if bs[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// replayed reports whether ev repeats something already handled (see the
+// package comment). Callers hold e.mu.
+func (e *entry) replayed(ev Event) bool {
+	src := ev.Source
+	if src == nil {
+		return false
+	}
+	if ev.Kind == EventExited {
+		return e.keeper != "" && src.Keeper != e.keeper
+	}
+	if c := e.spec.Committed; c != nil && c.Keeper == src.Keeper && ev.Kind != EventApproval &&
+		(src.Seq < c.Seq || src.Seq == c.Seq && src.Part <= c.Part) {
+		return true
+	}
+	e.keeper = src.Keeper
+	return false
 }
 
 // progress marks meaningful progress of the turn. Callers hold e.mu.
@@ -127,12 +203,17 @@ func (e *entry) recovery() agent.Recovery {
 func (h *Host) recover(e *entry, why string) {
 	e.mu.Lock()
 	r := &e.rec
+	if !r.Active || r.Intervention != "" || r.Failed != "" || e.recovering {
+		e.mu.Unlock() // already decided (an exit and a take-over both report it)
+		return
+	}
 	var msg string
 	var kind EventKind
 	switch {
-	case r.Blocker != nil:
-		r.Intervention = fmt.Sprintf("%s while the turn waited for a decision on %s (%s); its request is closed, a retry asks again", why, r.Blocker.Tool, r.Blocker.ID)
-		r.Blocker = nil
+	case len(r.Blockers) > 0:
+		b := r.Blockers[0]
+		r.Intervention = fmt.Sprintf("%s while the turn waited for a decision on %s (%s); its request is closed, a retry asks again", why, b.Tool, b.ID)
+		r.Blockers = nil
 		kind = agent.EventIntervention
 	case r.UserStop:
 		r.Intervention = why + " after a person stopped the turn"
@@ -144,13 +225,26 @@ func (h *Host) recover(e *entry, why string) {
 		r.Attempts++
 		e.recovering = true
 		msg = h.recoveryMessage(r.Clone())
+		e.recoveringMsg = msg
 		kind = agent.EventRecovered
 	}
 	text := r.Intervention + r.Failed
 	e.mu.Unlock()
 	// The decision is on disk before anything runs.
-	if err := h.save(e); err != nil && h.cfg.OnSaveError != nil {
-		go h.cfg.OnSaveError(e.spec.ID, err)
+	if err := h.save(e); err != nil {
+		if h.cfg.OnSaveError != nil {
+			go h.cfg.OnSaveError(e.spec.ID, err)
+		}
+		if msg != "" {
+			// Not saved: a resume could not be counted across a restart.
+			text = fmt.Sprintf("could not save the recovery decision: %v", err)
+			e.mu.Lock()
+			e.recovering = false
+			e.rec.Failed = text
+			e.mu.Unlock()
+			e.s.Log().Append(Event{Kind: agent.EventIntervention, Text: text})
+			return
+		}
 	}
 	if msg == "" {
 		e.s.Log().Append(Event{Kind: kind, Text: text})
@@ -160,14 +254,25 @@ func (h *Host) recover(e *entry, why string) {
 	go func() {
 		ctx, cancel := h.quitCtx()
 		defer cancel()
-		if err := h.start(ctx, e.spec.ID, func(s Session) error { return s.Send(ctx, msg) }, true); err != nil {
-			e.mu.Lock()
-			e.recovering = false
-			e.rec.Failed = fmt.Sprintf("resume failed: %v", err)
-			e.mu.Unlock()
-			h.saved(e) // not Active with no hold: a person decides
-			e.s.Log().Append(Event{Kind: EventOther, Text: "recovery failed", Err: err.Error()})
+		err := h.start(ctx, e.spec.ID, func(s Session) error { return s.Send(ctx, msg) }, true)
+		if err == nil {
+			return
 		}
+		// Shutdown (or too many live agents) cut the resume short: the
+		// decision on disk stays, the next host recovers the turn.
+		postponed := errors.Is(err, ErrShutdown) || errors.Is(err, ErrTooManyLive) || ctx.Err() != nil
+		e.mu.Lock()
+		e.recovering = false
+		if !postponed {
+			e.rec.Failed = fmt.Sprintf("resume failed: %v", err)
+		}
+		e.mu.Unlock()
+		if postponed {
+			e.s.Log().Append(Event{Kind: EventOther, Text: "recovery postponed", Err: err.Error()})
+			return
+		}
+		h.saved(e) // not Active with no hold: a person decides
+		e.s.Log().Append(Event{Kind: EventOther, Text: "recovery failed", Err: err.Error()})
 	}()
 }
 
@@ -193,17 +298,22 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	r.Attempts = 1
 	e.recovering = true
 	msg := h.recoveryMessage(r.Clone())
+	e.recoveringMsg = msg
 	e.mu.Unlock()
+	rollback := func() {
+		e.mu.Lock()
+		e.recovering = false
+		e.rec.Intervention, e.rec.Failed, e.rec.Attempts = prev.Intervention, prev.Failed, prev.Attempts
+		e.mu.Unlock()
+	}
 	if err := h.save(e); err != nil {
+		rollback()
 		return err
 	}
 	e.s.Log().Append(Event{Kind: agent.EventRecovered, Text: msg})
 	err = h.start(ctx, id, func(s Session) error { return s.Send(ctx, msg) }, true)
 	if err != nil {
-		e.mu.Lock()
-		e.recovering = false
-		e.rec.Intervention, e.rec.Failed, e.rec.Attempts = prev.Intervention, prev.Failed, prev.Attempts
-		e.mu.Unlock()
+		rollback()
 		h.saved(e)
 	}
 	return err
@@ -258,7 +368,7 @@ func (h *Host) checkStall(e *entry, now time.Time) {
 	st := e.s.State() // before e.mu: the session may append (and so call back) under its own locks
 	e.mu.Lock()
 	r := e.rec
-	due := r.Active && r.Blocker == nil && !e.stalled && live(st) &&
+	due := r.Active && len(r.Blockers) == 0 && !e.stalled && live(st) &&
 		!e.lastProgress.IsZero() && now.Sub(e.lastProgress) >= h.cfg.StallAfter
 	if due {
 		e.stalled = true
@@ -272,11 +382,16 @@ func (h *Host) checkStall(e *entry, now time.Time) {
 
 // reattach takes a kept agent over again after only the host's connection
 // to it ended (EventExited.Detached) during a turn, unless the host is
-// stopping it: the turn goes on, nothing is retried.
+// stopping it: the turn goes on, nothing is retried. If the take-over fails
+// (not because another host holds the session) or finds no agent, the turn
+// is treated as lost.
 func (h *Host) reattach(e *entry) {
 	e.mu.Lock()
 	want := e.rec.Active && !e.stopping
 	e.stopping = false
+	if want {
+		e.progress() // stall detection counts from the take-over
+	}
 	e.mu.Unlock()
 	k, ok := e.s.(agent.Keeper)
 	if !want || !ok {
@@ -285,8 +400,15 @@ func (h *Host) reattach(e *entry) {
 	go func() {
 		ctx, cancel := h.quitCtx()
 		defer cancel()
-		if _, err := k.TakeOver(ctx); err != nil {
+		took, err := k.TakeOver(ctx)
+		switch {
+		case err != nil:
 			e.s.Log().Append(Event{Kind: EventOther, Text: "re-attach failed", Err: err.Error()})
+			if !errors.Is(err, agent.ErrHeld) && ctx.Err() == nil {
+				h.recover(e, "the kept agent could not be taken over again")
+			}
+		case !took && ctx.Err() == nil:
+			h.recover(e, "the kept agent is gone")
 		}
 	}()
 }

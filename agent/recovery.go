@@ -30,12 +30,15 @@ type Recovery struct {
 	Active bool `json:"active,omitempty"`
 	// UserStop: a person stopped (interrupted) the running turn.
 	UserStop bool `json:"user_stop,omitempty"`
-	// Blocker is the approval or question the turn waits on, if any. Only
-	// an EventApproval sets it; a provider reports a question as an approval
-	// (claudehost does for AskUserQuestion). There is no event for a wait on
-	// a secret: a provider that waits on a secret must report it as an
-	// approval to be treated as person-blocked.
-	Blocker *Approval `json:"blocker,omitempty"`
+	// Blockers are the approvals and questions the turn waits on, in the
+	// order they opened: the turn waits on a person while any is open. Only
+	// an EventApproval adds one; a provider reports a question as an
+	// approval (claudehost does for AskUserQuestion). There is no event for
+	// a wait on a secret: a provider that waits on a secret must report it
+	// as an approval to be treated as person-blocked. A settled approval
+	// leaves the list; a cancelled one stays until the turn ends, except a
+	// sub-agent's (AgentID set), which leaves at once.
+	Blockers []Approval `json:"blockers,omitempty"`
 	// InFlight is the main agent's tool call that started and has no
 	// result (no receipt) yet.
 	InFlight *ToolCall `json:"in_flight,omitempty"`
@@ -66,9 +69,9 @@ func RecoveryMessage(r Recovery) string {
 
 // Clone returns a deep copy (the pointers are not shared).
 func (r Recovery) Clone() Recovery {
-	if r.Blocker != nil {
-		b := *r.Blocker
-		r.Blocker = &b
+	r.Blockers = append([]Approval(nil), r.Blockers...)
+	if len(r.Blockers) == 0 {
+		r.Blockers = nil
 	}
 	if r.InFlight != nil {
 		t := *r.InFlight
@@ -76,4 +79,10 @@ func (r Recovery) Clone() Recovery {
 		r.InFlight = &t
 	}
 	return r
+}
+
+// IsZero reports whether r holds nothing (a session that never ran a turn).
+func (r Recovery) IsZero() bool {
+	return r.Turn == 0 && !r.Active && !r.UserStop && len(r.Blockers) == 0 && r.InFlight == nil &&
+		r.Attempts == 0 && r.Intervention == "" && r.Failed == ""
 }

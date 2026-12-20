@@ -191,11 +191,14 @@ type entry struct {
 	// recovering (a self-check message is on its way: its acceptance
 	// continues the turn), stopping (the agent is stopped on purpose),
 	// lastProgress and stalled (see stallLoop).
-	rec          agent.Recovery
-	recovering   bool
-	stopping     bool
-	lastProgress time.Time
-	stalled      bool
+	rec           agent.Recovery
+	recovering    bool
+	recoveringMsg string // the self-check text recovering waits to see accepted
+	stopping      bool
+	hostStop      bool   // the stop is Host.Shutdown's (the turn is still recovered)
+	keeper        string // the keeper of the last event with a Source
+	lastProgress  time.Time
+	stalled       bool
 }
 
 // seqBlock is how many event seqs one registry write reserves.
@@ -226,7 +229,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, errors.New("host: Config.Open is required")
 	}
 	h := &Host{cfg: cfg, sessions: map[string]*entry{}, quit: make(chan struct{}), trimSig: make(chan struct{}, 1), startSem: make(chan struct{}, 1)}
-	var lost []*entry
+	var lost, goneKept []*entry
 	if cfg.Registry != nil {
 		recs, errs := cfg.Registry.Load()
 		h.loadErrs = errs
@@ -251,12 +254,11 @@ func New(cfg Config) (*Host, error) {
 			if rec.Recovery != nil {
 				e.rec = rec.Recovery.Clone()
 			}
-			if len(rec.Pending) > 0 && e.rec.Blocker == nil {
+			if len(rec.Pending) > 0 && len(e.rec.Blockers) == 0 {
 				// An approval was open when the host stopped (saved before
 				// the watcher saw it, or kept by Shutdown, which ends the
 				// turn): the turn waited on a person.
-				b := rec.Pending[0]
-				e.rec.Blocker, e.rec.Active = &b, true
+				e.rec.Blockers, e.rec.Active = append([]Approval(nil), rec.Pending...), true
 			}
 			h.mu.Lock()
 			h.sessions[rec.Spec.ID] = e
@@ -267,9 +269,15 @@ func New(cfg Config) (*Host, error) {
 				// no host was attached is recovered from its exit.
 				h.watch(e)
 				if k, ok := s.(agent.Keeper); ok {
-					if _, err := k.TakeOver(context.Background()); err != nil {
+					took, err := k.TakeOver(context.Background())
+					if err != nil {
 						h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: %w", rec.Spec.ID, err))
+					} else if !took {
+						goneKept = append(goneKept, e) // no keeper runs: the turn is lost
 					}
+					e.mu.Lock()
+					e.progress()
+					e.mu.Unlock()
 				}
 			}
 			if len(rec.Pending) > 0 {
@@ -287,6 +295,9 @@ func New(cfg Config) (*Host, error) {
 	}
 	for _, e := range lost {
 		h.recover(e, "the host restarted during the turn")
+	}
+	for _, e := range goneKept {
+		h.recover(e, "the kept agent is gone") // a no-op if its exit already did
 	}
 	if cfg.StallAfter > 0 {
 		h.loop.Add(1)
@@ -375,7 +386,7 @@ func (h *Host) saveWith(e *entry, pending []Approval) error {
 		pending = e.s.Pending()
 	}
 	var rec *agent.Recovery
-	if r := e.recovery(); r != (agent.Recovery{}) {
+	if r := e.recovery(); !r.IsZero() {
 		rec = &r
 	}
 	return h.cfg.Registry.Save(Record{
@@ -727,15 +738,13 @@ func live(st State) bool { return st == StateLive || st == StateBusy }
 // Send writes a message to a session, starting its agent if needed (and
 // making room under MaxLive first).
 func (h *Host) Send(ctx context.Context, id, text string) error {
-	h.personActs(id)
-	return h.start(ctx, id, func(s Session) error { return s.Send(ctx, text) }, true)
+	return h.personSends(ctx, id, func(s Session) error { return s.Send(ctx, text) })
 }
 
 // SendParts is Send for a message with images and file references (see
 // Session.SendParts).
 func (h *Host) SendParts(ctx context.Context, id string, parts []Part) error {
-	h.personActs(id)
-	return h.start(ctx, id, func(s Session) error { return s.SendParts(ctx, parts) }, true)
+	return h.personSends(ctx, id, func(s Session) error { return s.SendParts(ctx, parts) })
 }
 
 // Reacquire takes a released session back (see Session.Reacquire), making
@@ -1114,6 +1123,9 @@ func (h *Host) Shutdown(ctx context.Context) error {
 			// follows (it sees shutdown under opMu).
 			e.opMu.Lock()
 			defer e.opMu.Unlock()
+			e.mu.Lock()
+			e.hostStop = true // this stop leaves a running turn to be recovered
+			e.mu.Unlock()
 			pending := e.s.Pending() // Stop withdraws them; keep the list
 			var stopErr error
 			if k, ok := e.s.(agent.Keeper); ok && e.s.Capabilities().Keep {
@@ -1150,18 +1162,22 @@ func (h *Host) Shutdown(ctx context.Context) error {
 	}
 }
 
-// personActs: a person's own message ends an intervention or a failure; it
-// begins a turn of its own.
-func (h *Host) personActs(id string) {
-	if e, err := h.entry(id); err == nil {
-		e.mu.Lock()
-		held := e.rec.Intervention != "" || e.rec.Failed != ""
-		e.rec.Intervention, e.rec.Failed = "", ""
-		e.mu.Unlock()
-		if held {
-			h.saved(e) // the record must not keep the hold a person lifted
+// personSends runs a person's own message: once the session took it, it
+// ends an intervention or a failure (it begins a turn of its own). A send
+// that is refused changes nothing: the hold stays, in memory and on disk.
+func (h *Host) personSends(ctx context.Context, id string, send func(Session) error) error {
+	e, _ := h.entry(id) // start reports an unknown id
+	return h.start(ctx, id, func(s Session) error {
+		if err := send(s); err != nil {
+			return err
 		}
-	}
+		if e != nil {
+			e.mu.Lock()
+			e.rec.Intervention, e.rec.Failed = "", ""
+			e.mu.Unlock() // start saves the record next
+		}
+		return nil
+	}, true)
 }
 
 func orUnknown(s string) string {

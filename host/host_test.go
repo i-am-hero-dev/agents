@@ -497,7 +497,7 @@ func TestHostPendingApprovalAcrossRestart(t *testing.T) {
 				// The watcher wrote the pending approval when it opened.
 				deadline := time.Now().Add(5 * time.Second)
 				// (and the turn's blocker: the watcher's last write)
-				for r := recordOf(t, reg, "a"); len(r.Pending) == 0 || r.Recovery == nil || r.Recovery.Blocker == nil; r = recordOf(t, reg, "a") {
+				for r := recordOf(t, reg, "a"); len(r.Pending) == 0 || r.Recovery == nil || len(r.Recovery.Blockers) == 0; r = recordOf(t, reg, "a") {
 					if time.Now().After(deadline) {
 						t.Fatal("pending approval never saved")
 					}

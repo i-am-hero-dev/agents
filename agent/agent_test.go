@@ -60,10 +60,10 @@ func TestRecoveryMessageAndClone(t *testing.T) {
 	if m := RecoveryMessage(Recovery{InFlight: &ToolCall{Name: "Read"}}); !strings.Contains(m, "input {}") {
 		t.Fatalf("%q", m)
 	}
-	r := Recovery{Blocker: &Approval{ID: "a"}, InFlight: &ToolCall{ID: "t", Input: json.RawMessage(`{}`)}}
+	r := Recovery{Blockers: []Approval{{ID: "a"}}, InFlight: &ToolCall{ID: "t", Input: json.RawMessage(`{}`)}}
 	c := r.Clone()
-	c.Blocker.ID, c.InFlight.ID = "b", "u"
-	if r.Blocker.ID != "a" || r.InFlight.ID != "t" {
+	c.Blockers[0].ID, c.InFlight.ID = "b", "u"
+	if r.Blockers[0].ID != "a" || r.InFlight.ID != "t" {
 		t.Fatal("clone shares pointers")
 	}
 }

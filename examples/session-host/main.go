@@ -323,7 +323,7 @@ func (s *server) action(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.PathValue("action") {
 	case "interrupt":
-		err = sess.Interrupt(ctx)
+		err = s.h.Interrupt(ctx, id)
 	case "stop":
 		err = sess.Stop(ctx)
 	case "release":

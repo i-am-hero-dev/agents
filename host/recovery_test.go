@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,7 +502,7 @@ func TestRetryResetsAttempts(t *testing.T) {
 // A resume that cannot start marks the turn failed in the record, and a
 // person's Send lifts the hold in the record at once.
 func TestRecoverResumeFailedAndPersonSaves(t *testing.T) {
-	reg, _ := host.OpenRegistry(t.TempDir())
+	reg, regDir := newReg(t)
 	var f2 fakes
 	h, _ := host.New(host.Config{Registry: reg, Open: func(spec host.Spec) (agent.Session, error) {
 		s, _ := f2.open(spec)
@@ -537,10 +538,368 @@ func TestRecoverResumeFailedAndPersonSaves(t *testing.T) {
 	if !strings.HasPrefix(r.Recovery.Failed, "resume failed") || r.Recovery.Attempts != 1 {
 		t.Fatalf("not restored: %+v", r.Recovery)
 	}
-	// A person's Send over the cap is refused, but the hold is lifted and saved.
+	// A person's Send over the cap is refused: the hold stays, on disk too,
+	// so a new host does not resume the turn.
 	_ = h.Send(ctx, "b", "again")
 	r = recordOf(t, reg, "b")
-	if r.Recovery != nil && (r.Recovery.Failed != "" || r.Recovery.Intervention != "") {
-		t.Fatalf("record keeps the hold: %+v", r.Recovery)
+	if r.Recovery == nil || !strings.HasPrefix(r.Recovery.Failed, "resume failed") {
+		t.Fatalf("record lost the hold of a refused send: %+v", r.Recovery)
 	}
+	if st := h.List()[0].State; st != agent.StateFailed {
+		t.Fatalf("state %s", st)
+	}
+	reg2, _ := copyReg(t, regDir)
+	var f3 fakes
+	h2, _ := host.New(host.Config{Registry: reg2, Open: f3.open})
+	defer h2.Shutdown(ctx)
+	time.Sleep(100 * time.Millisecond)
+	if st := h2.List()[0].State; st != agent.StateFailed {
+		t.Fatalf("new host state %s", st)
+	}
+	if m := f3.get("b").Messages; m != nil {
+		t.Fatalf("new host resumed: %q", m)
+	}
+}
+
+// lazyStop is a session whose deliberate stops end no turn (the process
+// just goes), as a provider may do.
+type lazyStop struct{ *hosttest.Session }
+
+func (l lazyStop) end(why string) {
+	l.Log().Append(agent.Event{Kind: agent.EventStopped, Text: why})
+	l.Log().Append(agent.Event{Kind: agent.EventExited})
+}
+func (l lazyStop) Release(context.Context) error { l.end("release"); return nil }
+func (l lazyStop) Stop(context.Context) error    { l.end("stop"); return nil }
+
+// A deliberate Release in the middle of a turn is not a loss: nothing is
+// recovered, the record is no longer active. A Host.Shutdown in the middle
+// of a turn keeps it active, is not recovered by this host, and the next
+// host resumes it.
+func TestDeliberateStopNotRecovered(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := newReg(t)
+	var base fakes
+	open := func(spec host.Spec) (agent.Session, error) {
+		s, _ := base.open(spec)
+		return lazyStop{s.(*hosttest.Session)}, nil
+	}
+	h, _ := host.New(host.Config{Open: open, Registry: reg})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	if err := s.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitRecord(t, reg, "a", func(r host.Record) bool { return r.Recovery != nil && !r.Recovery.Active })
+	time.Sleep(50 * time.Millisecond)
+	if _, err := s.Log().Since(0); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := s.Log().Since(0)
+	for _, e := range evs {
+		if e.Kind == agent.EventRecovered || e.Kind == agent.EventIntervention {
+			t.Fatalf("a release was recovered: %+v", e)
+		}
+	}
+
+	// Shutdown mid-turn: recovered by the next host, not by this one.
+	reg3, dir3 := newReg(t)
+	var f2 fakes
+	open2 := func(spec host.Spec) (agent.Session, error) {
+		s, _ := f2.open(spec)
+		return lazyStop{s.(*hosttest.Session)}, nil
+	}
+	h2, _ := host.New(host.Config{Open: open2, Registry: reg3})
+	s2, _ := h2.Create(host.Spec{ID: "b"})
+	if err := h2.Send(ctx, "b", "hang Bash y"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s2, agent.EventToolUse, 1, nil)
+	waitRecord(t, reg3, "b", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.InFlight != nil })
+	if err := h2.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ = s2.Log().Since(0)
+	for _, e := range evs {
+		if e.Kind == agent.EventRecovered {
+			t.Fatalf("a shutdown was recovered by the stopping host: %+v", e)
+		}
+	}
+	if r := recordOf(t, reg3, "b"); r.Recovery == nil || !r.Recovery.Active {
+		t.Fatalf("shutdown mid-turn lost the turn: %+v", r.Recovery)
+	}
+	reg4, _ := copyReg(t, dir3)
+	var f4 fakes
+	h4, _ := host.New(host.Config{Open: f4.open, Registry: reg4})
+	defer h4.Shutdown(ctx)
+	s4, _ := h4.Get("b")
+	waitEvent(t, s4, agent.EventRecovered, 1, nil)
+}
+
+// A session whose self-check send blocks until released or cancelled.
+type slowSend struct {
+	*hosttest.Session
+	hold    string
+	release chan struct{}
+}
+
+func (s slowSend) Send(ctx context.Context, text string) error {
+	if text == s.hold {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.Session.Send(ctx, text)
+}
+
+// A resume cut short by Shutdown does not fail the turn for good: the
+// record keeps the counted attempt, and the next host resumes again.
+func TestRecoverPostponedByShutdown(t *testing.T) {
+	ctx := context.Background()
+	reg, dir := newReg(t)
+	var f1 fakes
+	h1, _ := host.New(host.Config{Open: f1.open, Registry: reg})
+	defer h1.Shutdown(ctx)
+	s1, _ := h1.Create(host.Spec{ID: "a"})
+	if err := h1.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s1, agent.EventToolUse, 1, nil)
+	waitRecord(t, reg, "a", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.InFlight != nil })
+
+	reg2, dir2 := copyReg(t, dir)
+	var f2 fakes
+	h2, _ := host.New(host.Config{Registry: reg2, RecoveryMessage: func(agent.Recovery) string { return "check it" },
+		Open: func(spec host.Spec) (agent.Session, error) {
+			s, _ := f2.open(spec)
+			return slowSend{Session: s.(*hosttest.Session), hold: "check it", release: make(chan struct{})}, nil
+		}})
+	s2, _ := h2.Get("a")
+	waitEvent(t, s2, agent.EventRecovered, 1, nil)
+	if err := h2.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s2, agent.EventOther, 1, func(e agent.Event) bool { return e.Text == "recovery postponed" })
+	r := recordOf(t, reg2, "a")
+	if r.Recovery == nil || r.Recovery.Failed != "" || !r.Recovery.Active || r.Recovery.Attempts != 1 {
+		t.Fatalf("record after a cut-short resume: %+v", r.Recovery)
+	}
+	reg3, _ := copyReg(t, dir2)
+	var f3 fakes
+	h3, _ := host.New(host.Config{Open: f3.open, Registry: reg3})
+	defer h3.Shutdown(ctx)
+	s3, _ := h3.Get("a")
+	waitEvent(t, s3, agent.EventRecovered, 1, nil)
+	waitRecord(t, reg3, "a", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.Attempts == 2 })
+}
+
+// When the decision cannot be saved nothing is resumed: the turn is failed
+// in memory, and Retry (whose own save fails too) puts everything back
+// until the registry works again.
+func TestRecoverSaveFailureResumesNothing(t *testing.T) {
+	ctx := context.Background()
+	reg, dir := newReg(t)
+	var f fakes
+	var saveErrs atomic.Int32
+	h, _ := host.New(host.Config{Open: f.open, Registry: reg, OnSaveError: func(string, error) { saveErrs.Add(1) }})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	waitRecord(t, reg, "a", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.InFlight != nil })
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if f2, err := os.Create(filepath.Join(dir, "probe")); err == nil {
+		f2.Close()
+		t.Skip("the registry dir is writable anyway (root?)")
+	}
+	f.get("a").Crash("signal: killed")
+	ev := waitEvent(t, s, agent.EventIntervention, 1, nil)
+	if !strings.Contains(ev.Text, "could not save the recovery decision") {
+		t.Fatalf("reason %q", ev.Text)
+	}
+	if st := h.List()[0].State; st != agent.StateFailed {
+		t.Fatalf("state %s", st)
+	}
+	msgs := func() []string {
+		fk := f.get("a")
+		fk.Lock()
+		defer fk.Unlock()
+		return append([]string(nil), fk.Messages...)
+	}
+	if m := msgs(); len(m) != 1 {
+		t.Fatalf("a resume was sent without a saved decision: %q", m)
+	}
+	if saveErrs.Load() == 0 {
+		t.Fatal("save error not reported")
+	}
+	// Retry's own save fails: nothing is sent, the failure stays.
+	if err := h.Retry(ctx, "a"); err == nil {
+		t.Fatal("retry without a working registry")
+	}
+	if st := h.List()[0].State; st != agent.StateFailed {
+		t.Fatalf("state after a failed retry %s", st)
+	}
+	if m := msgs(); len(m) != 1 {
+		t.Fatalf("retry sent: %q", m)
+	}
+	// With the registry back, Retry works.
+	os.Chmod(dir, 0o700)
+	if err := h.Retry(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if m := msgs(); len(m) != 2 {
+		t.Fatalf("retry after repair: %q", m)
+	}
+}
+
+// Two approvals open, the later one settled, the process lost: the turn
+// still waited on the first. A sub-agent's cancelled approval holds nothing.
+func TestRecoverSeveralBlockers(t *testing.T) {
+	ctx := context.Background()
+	var f fakes
+	h, _ := host.New(host.Config{Open: f.open})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	ap := func(id, agentID string) *agent.Approval {
+		return &agent.Approval{ID: id, Tool: "T" + id, AgentID: agentID}
+	}
+	done := func(id, agentID, outcome string) agent.Event {
+		a := ap(id, agentID)
+		a.Outcome = outcome
+		return agent.Event{Kind: agent.EventApprovalDone, Approval: a}
+	}
+	s.Log().Append(agent.Event{Kind: agent.EventApproval, Approval: ap("A", "")})
+	s.Log().Append(agent.Event{Kind: agent.EventApproval, Approval: ap("B", "")})
+	s.Log().Append(agent.Event{Kind: agent.EventApproval, Approval: ap("C", "sub")})
+	s.Log().Append(done("B", "", "allow"))
+	s.Log().Append(done("C", "sub", "cancelled"))
+	time.Sleep(100 * time.Millisecond)
+	f.get("a").Crash("killed")
+	ev := waitEvent(t, s, agent.EventIntervention, 1, nil)
+	if !strings.Contains(ev.Text, "(A)") {
+		t.Fatalf("intervention names %q, want approval A", ev.Text)
+	}
+
+	// Only a sub-agent's cancelled approval was open: the turn is resumed.
+	s2, _ := h.Create(host.Spec{ID: "b"})
+	if err := h.Send(ctx, "b", "hang Bash y"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s2, agent.EventToolUse, 1, nil)
+	s2.Log().Append(agent.Event{Kind: agent.EventApproval, Approval: ap("C", "sub")})
+	s2.Log().Append(done("C", "sub", "cancelled"))
+	time.Sleep(100 * time.Millisecond)
+	f.get("b").Crash("killed")
+	waitEvent(t, s2, agent.EventRecovered, 1, nil)
+}
+
+// Only the self-check text continues the turn; a person's message that is
+// accepted first starts a turn of its own.
+func TestRecoveringConsumedOnlyBySelfCheck(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := newReg(t)
+	var f fakes
+	rel := make(chan struct{})
+	h, _ := host.New(host.Config{Registry: reg, RecoveryMessage: func(agent.Recovery) string { return "check it" },
+		Open: func(spec host.Spec) (agent.Session, error) {
+			s, _ := f.open(spec)
+			return slowSend{Session: s.(*hosttest.Session), hold: "check it", release: rel}, nil
+		}})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	f.get("a").Crash("killed")
+	waitEvent(t, s, agent.EventRecovered, 1, nil)
+	s.Log().Append(agent.Event{Kind: agent.EventAccepted, Text: "a person's words"})
+	r := waitRecord(t, reg, "a", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.Turn == 2 })
+	if r.Recovery.Attempts != 0 {
+		t.Fatalf("a person's message was taken as the self-check: %+v", r.Recovery)
+	}
+	close(rel)
+}
+
+// Events of a kept agent at or before the committed Source are not counted
+// again, and an exit of another keeper is not a loss.
+func TestReplayedEventsIgnored(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := newReg(t)
+	var f fakes
+	h, _ := host.New(host.Config{Open: f.open, Registry: reg})
+	defer h.Shutdown(ctx)
+	s, _ := h.Create(host.Spec{ID: "a", Committed: &agent.Source{Keeper: "k", Seq: 5}})
+	src := func(k string, n int64) *agent.Source { return &agent.Source{Keeper: k, Seq: n} }
+	s.Log().Append(agent.Event{Kind: agent.EventAccepted, Text: "old", Source: src("k", 3)})
+	s.Log().Append(agent.Event{Kind: agent.EventAccepted, Text: "new", Source: src("k", 6)})
+	r := waitRecord(t, reg, "a", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.Turn >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	if r = recordOf(t, reg, "a"); r.Recovery.Turn != 1 {
+		t.Fatalf("a replayed accept counted: %+v", r.Recovery)
+	}
+	s.Log().Append(agent.Event{Kind: agent.EventExited, Err: "old keeper", Source: src("older", 9)})
+	time.Sleep(100 * time.Millisecond)
+	evs, _ := s.Log().Since(0)
+	for _, e := range evs {
+		if e.Kind == agent.EventRecovered || e.Kind == agent.EventIntervention {
+			t.Fatalf("another keeper's exit was recovered: %+v", e)
+		}
+	}
+	s.Log().Append(agent.Event{Kind: agent.EventExited, Err: "gone", Source: src("k", 7)})
+	waitEvent(t, s, agent.EventRecovered, 1, nil)
+}
+
+// keptGone is a kept fake whose agent is no longer running at take-over.
+type keptGone struct{ *hosttest.Session }
+
+func (k keptGone) Capabilities() agent.Capabilities {
+	c := k.Session.Capabilities()
+	c.Keep = true
+	return c
+}
+func (k keptGone) TakeOver(context.Context) (bool, error) { return false, nil }
+func (k keptGone) Detach(context.Context) error           { return nil }
+
+// A kept record that was mid-turn whose keeper is gone at take-over is a
+// lost turn: it is resumed.
+func TestKeptAgentGoneAtTakeOver(t *testing.T) {
+	ctx := context.Background()
+	reg, dir := newReg(t)
+	var f1 fakes
+	h1, _ := host.New(host.Config{Registry: reg, Open: func(spec host.Spec) (agent.Session, error) {
+		s, _ := f1.open(spec)
+		return keptGone{s.(*hosttest.Session)}, nil
+	}})
+	defer h1.Shutdown(ctx)
+	s1, _ := h1.Create(host.Spec{ID: "a"})
+	if err := h1.Send(ctx, "a", "hang Bash x"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s1, agent.EventToolUse, 1, nil)
+	waitRecord(t, reg, "a", func(r host.Record) bool { return r.Kept && r.Recovery != nil && r.Recovery.InFlight != nil })
+	reg2, _ := copyReg(t, dir)
+	var f2 fakes
+	h2, _ := host.New(host.Config{Registry: reg2, Open: func(spec host.Spec) (agent.Session, error) {
+		s, _ := f2.open(spec)
+		return keptGone{s.(*hosttest.Session)}, nil
+	}})
+	defer h2.Shutdown(ctx)
+	s2, _ := h2.Get("a")
+	waitEvent(t, s2, agent.EventRecovered, 1, nil)
 }
