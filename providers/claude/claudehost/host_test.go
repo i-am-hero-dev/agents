@@ -274,8 +274,9 @@ func TestHost_PendingApprovalAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, h2.LoadErrors())
 	}
-	evs, _ := s2.Log().Since(s2.Log().Last() - 1)
-	if len(evs) != 1 || evs[0].Approval == nil || evs[0].Approval.ID != asked.ID || evs[0].Approval.Outcome != "cancelled" || evs[0].Approval.Message != host.RestartReason {
+	// Closed, and the turn waits for a person (intervention): nothing ran.
+	evs, _ := s2.Log().Since(s2.Log().Last() - 2)
+	if len(evs) != 2 || evs[1].Kind != agent.EventIntervention || evs[0].Approval == nil || evs[0].Approval.ID != asked.ID || evs[0].Approval.Outcome != "cancelled" || evs[0].Approval.Message != host.RestartReason {
 		t.Fatalf("after restart the approval is %+v", evs)
 	}
 	if err := s2.Approve(ctx, asked.ID, agent.Decision{Allow: true}); !errors.Is(err, agent.ErrUnknownApproval) {

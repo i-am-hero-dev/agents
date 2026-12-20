@@ -420,7 +420,7 @@ func Convert(e client.Event) []agent.Event {
 	case client.EventStopped:
 		return one(agent.Event{Kind: agent.EventStopped, Text: e.Text})
 	case client.EventExited:
-		he := agent.Event{Kind: agent.EventExited}
+		he := agent.Event{Kind: agent.EventExited, Detached: e.Detached}
 		if e.Err != nil {
 			he.Err = e.Err.Error()
 		}

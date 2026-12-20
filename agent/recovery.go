@@ -1,0 +1,75 @@
+package agent
+
+import "encoding/json"
+
+// Recovery events and state. A host keeps a Recovery per session, saved
+// before it resumes anything, so the decision survives a host restart.
+const (
+	// EventRecovered: the agent's process was lost during a turn and the
+	// host resumed the conversation with a self-check message (Text).
+	EventRecovered EventKind = "recovered"
+	// EventIntervention: the process was lost while the turn waited on a
+	// person (an approval, a question, a user stop); nothing was resumed.
+	// Text is the reason. A Send or Host.Retry continues.
+	EventIntervention EventKind = "intervention"
+	// EventStalled: a turn made no meaningful progress (model output, a tool
+	// start or end) for the host's StallAfter. One per episode.
+	EventStalled EventKind = "stalled"
+)
+
+// StateIntervention: the turn is stopped until a person acts (see
+// EventIntervention).
+const StateIntervention State = "intervention"
+
+// Recovery is what a host knows about a session's current turn, to decide
+// what to do when its process is lost. It round-trips through JSON.
+type Recovery struct {
+	// Turn counts the turns a user message began.
+	Turn int64 `json:"turn"`
+	// Active: a turn runs (a message was taken, its turn did not end).
+	Active bool `json:"active,omitempty"`
+	// UserStop: a person stopped (interrupted) the running turn.
+	UserStop bool `json:"user_stop,omitempty"`
+	// Blocker is the approval or question the turn waits on, if any.
+	Blocker *Approval `json:"blocker,omitempty"`
+	// InFlight is the main agent's tool call that started and has no
+	// result (no receipt) yet.
+	InFlight *ToolCall `json:"in_flight,omitempty"`
+	// Attempts is how many times this turn was recovered.
+	Attempts int `json:"attempts,omitempty"`
+	// Intervention is the reason the turn waits for a person; Failed the
+	// reason it was given up. At most one is set.
+	Intervention string `json:"intervention,omitempty"`
+	Failed       string `json:"failed,omitempty"`
+}
+
+// RecoveryMessage is the default self-check message sent when a turn's
+// process was lost: what was going on, and what to do.
+func RecoveryMessage(r Recovery) string {
+	msg := "Your previous process ended unexpectedly in the middle of this task."
+	if t := r.InFlight; t != nil {
+		in := string(t.Input)
+		if len(in) > 2000 {
+			in = in[:2000] + "…"
+		}
+		if in == "" {
+			in = "{}"
+		}
+		msg += " It was running the tool " + t.Name + " with input " + in + "; whether that call took effect is unknown."
+	}
+	return msg + " Check what actually took effect, fix or finish anything left half-done, then continue."
+}
+
+// Clone returns a deep copy (the pointers are not shared).
+func (r Recovery) Clone() Recovery {
+	if r.Blocker != nil {
+		b := *r.Blocker
+		r.Blocker = &b
+	}
+	if r.InFlight != nil {
+		t := *r.InFlight
+		t.Input = append(json.RawMessage(nil), t.Input...)
+		r.InFlight = &t
+	}
+	return r
+}

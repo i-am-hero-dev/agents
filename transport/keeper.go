@@ -364,6 +364,18 @@ func (p *KeeperProcess) Wait() error {
 	return nil
 }
 
+// AgentRuns reports, once the Process ended, whether only this connection
+// ended (detached, fenced, lost) with no exit of the agent recorded: the
+// agent may run on behind its keeper.
+func (p *KeeperProcess) AgentRuns() bool {
+	select {
+	case <-p.done:
+		return p.exit == nil
+	default:
+		return true
+	}
+}
+
 // KeeperExitError is a non-zero exit of a kept agent.
 type KeeperExitError struct{ Exit keeper.Exit }
 

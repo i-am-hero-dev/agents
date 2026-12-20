@@ -85,6 +85,15 @@ type Config struct {
 	// WorktreeDir is where Spec.Worktree checkouts go. Default: a
 	// "<repo>-sessions" folder next to each repo.
 	WorktreeDir string
+	// MaxRecoveries caps how often one turn is resumed after its process
+	// was lost (0: DefaultMaxRecoveries, negative: never). See Retry.
+	MaxRecoveries int
+	// RecoveryMessage builds the self-check message a lost turn is resumed
+	// with (nil: agent.RecoveryMessage).
+	RecoveryMessage func(agent.Recovery) string
+	// StallAfter: a running turn with a live process and no model output or
+	// tool start/end for this long gets one EventStalled (0: never).
+	StallAfter time.Duration
 }
 
 // ErrSpendCap: a spend cap is reached; the host starts no new turn.
@@ -177,6 +186,16 @@ type entry struct {
 	// seqMu orders seq reservations (EventLog.Reserve) with Remove. It is
 	// never held while calling the Session, which may be appending.
 	seqMu sync.Mutex
+
+	// Under mu: the current turn's recovery state (saved in the record),
+	// recovering (a self-check message is on its way: its acceptance
+	// continues the turn), stopping (the agent is stopped on purpose),
+	// lastProgress and stalled (see stallLoop).
+	rec          agent.Recovery
+	recovering   bool
+	stopping     bool
+	lastProgress time.Time
+	stalled      bool
 }
 
 // seqBlock is how many event seqs one registry write reserves.
@@ -207,6 +226,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, errors.New("host: Config.Open is required")
 	}
 	h := &Host{cfg: cfg, sessions: map[string]*entry{}, quit: make(chan struct{}), trimSig: make(chan struct{}, 1), startSem: make(chan struct{}, 1)}
+	var lost []*entry
 	if cfg.Registry != nil {
 		recs, errs := cfg.Registry.Load()
 		h.loadErrs = errs
@@ -228,7 +248,24 @@ func New(cfg Config) (*Host, error) {
 				s.Log().Append(Event{Kind: EventApprovalDone, Approval: &a})
 			}
 			e := newEntry(rec.Spec, s, rec.Created, rec.LastActive, rec.SpentUSD)
+			if rec.Recovery != nil {
+				e.rec = rec.Recovery.Clone()
+			}
+			if len(rec.Pending) > 0 && e.rec.Blocker == nil {
+				// An approval was open when the host stopped (saved before
+				// the watcher saw it, or kept by Shutdown, which ends the
+				// turn): the turn waited on a person.
+				b := rec.Pending[0]
+				e.rec.Blocker, e.rec.Active = &b, true
+			}
+			h.mu.Lock()
+			h.sessions[rec.Spec.ID] = e
+			h.mu.Unlock()
 			if kept {
+				// Watched first: the journal the take-over replays updates
+				// the turn's state, and an agent that ended mid-turn while
+				// no host was attached is recovered from its exit.
+				h.watch(e)
 				if k, ok := s.(agent.Keeper); ok {
 					if _, err := k.TakeOver(context.Background()); err != nil {
 						h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: %w", rec.Spec.ID, err))
@@ -240,9 +277,20 @@ func New(cfg Config) (*Host, error) {
 					h.loadErrs = append(h.loadErrs, fmt.Errorf("host: save %s: %w", rec.Spec.ID, err))
 				}
 			}
-			h.sessions[rec.Spec.ID] = e
-			h.watch(e)
+			if !kept {
+				h.watch(e)
+				if r := e.recovery(); r.Active && r.Intervention == "" && r.Failed == "" {
+					lost = append(lost, e) // its process went with the old host
+				}
+			}
 		}
+	}
+	for _, e := range lost {
+		h.recover(e, "the host restarted during the turn")
+	}
+	if cfg.StallAfter > 0 {
+		h.loop.Add(1)
+		go h.stallLoop()
 	}
 	if cfg.IdleAfter > 0 {
 		h.loop.Add(1)
@@ -326,10 +374,15 @@ func (h *Host) saveWith(e *entry, pending []Approval) error {
 	if pending == nil {
 		pending = e.s.Pending()
 	}
+	var rec *agent.Recovery
+	if r := e.recovery(); r != (agent.Recovery{}) {
+		rec = &r
+	}
 	return h.cfg.Registry.Save(Record{
 		Spec: spec, State: e.s.State(), Created: e.created,
 		LastActive: e.lastActive(), NextSeq: e.s.Log().Last() + 1,
 		Pending: pending, SpentUSD: spent, Kept: e.s.Capabilities().Keep,
+		Recovery: rec,
 	})
 }
 
@@ -467,8 +520,17 @@ func (h *Host) observe(e *entry, ev Event) {
 	if testObserved != nil {
 		testObserved(ev)
 	}
+	if save, lost := e.track(ev); lost {
+		h.recover(e, "the agent's process ended ("+orUnknown(ev.Err)+")")
+		return
+	} else if ev.Kind == EventExited && ev.Detached {
+		h.reattach(e) // re-attach: nothing is retried
+	} else if save && ev.Kind != EventAccepted {
+		h.saved(e)
+	}
 	switch ev.Kind {
 	case EventAccepted:
+		h.saved(e)
 		e.mu.Lock()
 		first := !e.spec.Existing
 		e.spec.Existing = true
@@ -509,6 +571,13 @@ func (h *Host) account(e *entry) {
 
 // capErr is the cap that forbids a new turn in e, if any.
 func (h *Host) capErr(e *entry) error {
+	if h.cfg.Budget != nil {
+		// Every session's cost so far, not only what the watchers booked:
+		// a watcher may not have reached a turn that already ended.
+		for _, x := range h.entries() {
+			h.account(x)
+		}
+	}
 	h.account(e)
 	spent := e.spent()
 	e.mu.Lock()
@@ -628,7 +697,7 @@ func (h *Host) List() []Info {
 		spent := e.spent()
 		out = append(out, Info{
 			SpentUSD: spent,
-			Spec:     spec, State: e.s.State(), Created: e.created,
+			Spec:     spec, State: e.state(), Created: e.created,
 			LastActive: e.lastActive(), LastSeq: e.s.Log().Last(),
 			Tasks: e.s.Tasks(), Capabilities: e.s.Capabilities(),
 		})
@@ -658,12 +727,14 @@ func live(st State) bool { return st == StateLive || st == StateBusy }
 // Send writes a message to a session, starting its agent if needed (and
 // making room under MaxLive first).
 func (h *Host) Send(ctx context.Context, id, text string) error {
+	h.personActs(id)
 	return h.start(ctx, id, func(s Session) error { return s.Send(ctx, text) }, true)
 }
 
 // SendParts is Send for a message with images and file references (see
 // Session.SendParts).
 func (h *Host) SendParts(ctx context.Context, id string, parts []Part) error {
+	h.personActs(id)
 	return h.start(ctx, id, func(s Session) error { return s.SendParts(ctx, parts) }, true)
 }
 
@@ -1077,4 +1148,31 @@ func (h *Host) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return fmt.Errorf("host: shutdown: %w", ctx.Err())
 	}
+}
+
+// personActs: a person's own message ends an intervention or a failure; it
+// begins a turn of its own.
+func (h *Host) personActs(id string) {
+	if e, err := h.entry(id); err == nil {
+		e.mu.Lock()
+		e.rec.Intervention, e.rec.Failed = "", ""
+		e.mu.Unlock()
+	}
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "no error reported"
+	}
+	return s
+}
+
+// state is the session's state as the host shows it: intervention or
+// failed while recovery holds it and no agent runs.
+func (e *entry) state() State {
+	st := e.s.State()
+	if held := e.heldState(); held != "" && !live(st) {
+		return held
+	}
+	return st
 }

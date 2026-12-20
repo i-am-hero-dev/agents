@@ -739,6 +739,7 @@ func (s *Session) Detach(ctx context.Context) error {
 		return s.stop(ctx, "detach")
 	}
 	s.cur.Store(nil)
+	c.enqueue(Event{Kind: EventStopped, Text: "detach"}) // on purpose: in order, before EventExited
 	err := c.Detach()
 	if uerr := s.lock.Unlock(); uerr != nil && err == nil {
 		err = uerr

@@ -64,6 +64,9 @@ type Event struct {
 	// transcript (--resume).
 	Resumed bool
 	Err     error // EventExited
+	// Detached (EventExited of a kept process): only the connection to the
+	// keeper ended; no exit of the agent was recorded and it may run on.
+	Detached bool
 	// Permission is set on EventPermission and EventPermissionDone.
 	Permission *PermissionEvent
 	// Proc numbers the process of a Session the event came from: 1 for the

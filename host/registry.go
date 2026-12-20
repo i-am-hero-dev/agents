@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/i-am-hero-dev/agents/agent"
 )
 
 // Record is what the registry keeps per session.
@@ -31,6 +33,9 @@ type Record struct {
 	// Kept: the agent outlives the host (Capabilities.Keep). The next host
 	// takes it over and leaves Pending open instead of cancelling them.
 	Kept bool `json:"kept,omitempty"`
+	// Recovery is the current turn's state, saved before the host resumes
+	// a lost turn (see Retry), so its decisions survive a restart.
+	Recovery *agent.Recovery `json:"recovery,omitempty"`
 }
 
 // Registry keeps one JSON file per session in a directory, written

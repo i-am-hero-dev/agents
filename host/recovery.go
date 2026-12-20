@@ -1,0 +1,278 @@
+package host
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/agent"
+)
+
+// Recovery: what the host does when a session's agent process is lost
+// during a turn.
+//
+//   - re-attach: the agent runs on behind its keeper (Capabilities.Keep);
+//     the next host takes it over and nothing is retried.
+//   - cold resume: the process is gone. If the turn waited on a person (an
+//     approval, a question, a user stop), the session enters intervention
+//     and nothing runs; its old approval is closed, and a retry makes the
+//     agent ask again under a new id. Otherwise the conversation is resumed
+//     with a self-check message (Config.RecoveryMessage), at most
+//     MaxRecoveries times per turn; after that the session is failed.
+//
+// The turn's state (agent.Recovery) is saved in the registry before
+// anything is resumed, so the count holds across host restarts.
+
+// DefaultMaxRecoveries is MaxRecoveries when Config leaves it 0.
+const DefaultMaxRecoveries = 3
+
+func (h *Host) maxRecoveries() int {
+	if h.cfg.MaxRecoveries == 0 {
+		return DefaultMaxRecoveries
+	}
+	return max(h.cfg.MaxRecoveries, 0)
+}
+
+func (h *Host) recoveryMessage(r agent.Recovery) string {
+	if h.cfg.RecoveryMessage != nil {
+		return h.cfg.RecoveryMessage(r)
+	}
+	return agent.RecoveryMessage(r)
+}
+
+// track updates e's Recovery from one event. save: the record should be
+// written; lost: the process ended during a turn, not on purpose.
+func (e *entry) track(ev Event) (save, lost bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r := &e.rec
+	switch ev.Kind {
+	case EventAccepted:
+		if !ev.Steer {
+			if e.recovering {
+				e.recovering = false // the self-check message: the same turn
+			} else {
+				r.Turn++
+				r.Attempts = 0
+			}
+		}
+		r.Active, r.UserStop, r.Intervention, r.Failed = true, false, "", ""
+		e.progress()
+		return true, false
+	case EventToolUse:
+		if ev.Agent == nil && ev.Tool != nil {
+			t := *ev.Tool
+			r.InFlight = &t
+		}
+		e.progress()
+		return true, false
+	case EventToolResult:
+		if ev.Agent == nil && ev.Tool != nil && r.InFlight != nil && r.InFlight.ID == ev.Tool.ID {
+			r.InFlight = nil
+		}
+		e.progress()
+		return true, false
+	case EventText:
+		e.progress()
+	case EventApproval:
+		if r.Active && ev.Approval != nil {
+			a := *ev.Approval
+			r.Blocker = &a
+		}
+	case EventApprovalDone:
+		// Cancelled is no decision (the process went, or the turn was
+		// interrupted and ends next): the turn still waited on a person.
+		if ev.Approval != nil && r.Blocker != nil && r.Blocker.ID == ev.Approval.ID && ev.Approval.Outcome != "cancelled" {
+			r.Blocker = nil
+			e.progress()
+		}
+	case EventTurnEnd:
+		r.Active, r.InFlight, r.Blocker, r.UserStop = false, nil, nil, false
+		e.stalled = false
+	case EventStopped:
+		e.stopping = true
+	case EventStarted:
+		e.stopping = false
+	case EventExited:
+		lost = r.Active && !e.stopping && !ev.Detached && r.Intervention == "" && r.Failed == ""
+		if !ev.Detached {
+			e.stopping = false // reattach reads it for a detached exit
+		}
+		return lost, lost
+	}
+	return false, false
+}
+
+// progress marks meaningful progress of the turn. Callers hold e.mu.
+func (e *entry) progress() {
+	e.lastProgress = time.Now()
+	e.stalled = false
+}
+
+// recovery returns a copy of e's Recovery.
+func (e *entry) recovery() agent.Recovery {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.rec.Clone()
+}
+
+// recover decides what a lost turn gets (see the package comment above),
+// saves that decision, then acts on it: why says how the process was lost.
+func (h *Host) recover(e *entry, why string) {
+	e.mu.Lock()
+	r := &e.rec
+	var msg string
+	var kind EventKind
+	switch {
+	case r.Blocker != nil:
+		r.Intervention = fmt.Sprintf("%s while the turn waited for a decision on %s (%s); its request is closed, a retry asks again", why, r.Blocker.Tool, r.Blocker.ID)
+		r.Blocker = nil
+		kind = agent.EventIntervention
+	case r.UserStop:
+		r.Intervention = why + " after a person stopped the turn"
+		kind = agent.EventIntervention
+	case r.Attempts >= h.maxRecoveries():
+		r.Failed = fmt.Sprintf("%s; gave up after %d recoveries of this turn", why, r.Attempts)
+		kind = agent.EventIntervention
+	default:
+		r.Attempts++
+		e.recovering = true
+		msg = h.recoveryMessage(r.Clone())
+		kind = agent.EventRecovered
+	}
+	text := r.Intervention + r.Failed
+	e.mu.Unlock()
+	// The decision is on disk before anything runs.
+	if err := h.save(e); err != nil && h.cfg.OnSaveError != nil {
+		go h.cfg.OnSaveError(e.spec.ID, err)
+	}
+	if msg == "" {
+		e.s.Log().Append(Event{Kind: kind, Text: text})
+		return
+	}
+	e.s.Log().Append(Event{Kind: kind, Text: msg})
+	go func() {
+		ctx, cancel := h.quitCtx()
+		defer cancel()
+		if err := h.start(ctx, e.spec.ID, func(s Session) error { return s.Send(ctx, msg) }, true); err != nil {
+			e.mu.Lock()
+			e.recovering = false
+			e.mu.Unlock()
+			e.s.Log().Append(Event{Kind: EventOther, Text: "recovery failed", Err: err.Error()})
+		}
+	}()
+}
+
+// Retry is a person's go-ahead for a session in intervention (or failed):
+// the conversation is resumed with the self-check message, and anything
+// the agent needs approved it asks for again, under a new id.
+func (h *Host) Retry(ctx context.Context, id string) error {
+	e, err := h.entry(id)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	r := &e.rec
+	if r.Intervention == "" && r.Failed == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("host: %s: nothing to retry", id)
+	}
+	r.Intervention, r.Failed = "", ""
+	r.Attempts++
+	e.recovering = true
+	msg := h.recoveryMessage(r.Clone())
+	e.mu.Unlock()
+	if err := h.save(e); err != nil {
+		return err
+	}
+	e.s.Log().Append(Event{Kind: agent.EventRecovered, Text: msg})
+	err = h.start(ctx, id, func(s Session) error { return s.Send(ctx, msg) }, true)
+	if err != nil {
+		e.mu.Lock()
+		e.recovering = false
+		e.mu.Unlock()
+	}
+	return err
+}
+
+// Interrupt stops the session's running turn on a person's behalf: if its
+// process is lost before the turn ends, the turn is not resumed.
+func (h *Host) Interrupt(ctx context.Context, id string) error {
+	e, err := h.entry(id)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.rec.UserStop = e.rec.Active
+	e.mu.Unlock()
+	h.saved(e)
+	return e.s.Interrupt(ctx)
+}
+
+// heldState is the state recovery holds a session in, if any.
+func (e *entry) heldState() State {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	switch {
+	case e.rec.Failed != "":
+		return StateFailed
+	case e.rec.Intervention != "":
+		return agent.StateIntervention
+	}
+	return ""
+}
+
+// stallLoop emits EventStalled for a turn with a live process that made no
+// meaningful progress for StallAfter, once per episode.
+func (h *Host) stallLoop() {
+	defer h.loop.Done()
+	tick := time.NewTicker(max(h.cfg.StallAfter/4, 10*time.Millisecond))
+	defer tick.Stop()
+	for {
+		select {
+		case <-h.quit:
+			return
+		case now := <-tick.C:
+			for _, e := range h.entries() {
+				h.checkStall(e, now)
+			}
+		}
+	}
+}
+
+func (h *Host) checkStall(e *entry, now time.Time) {
+	st := e.s.State() // before e.mu: the session may append (and so call back) under its own locks
+	e.mu.Lock()
+	r := e.rec
+	due := r.Active && r.Blocker == nil && !e.stalled && live(st) &&
+		!e.lastProgress.IsZero() && now.Sub(e.lastProgress) >= h.cfg.StallAfter
+	if due {
+		e.stalled = true
+	}
+	since := now.Sub(e.lastProgress).Round(time.Second)
+	e.mu.Unlock()
+	if due {
+		e.s.Log().Append(Event{Kind: agent.EventStalled, Text: fmt.Sprintf("no progress for %s", since)})
+	}
+}
+
+// reattach takes a kept agent over again after only the host's connection
+// to it ended (EventExited.Detached) during a turn, unless the host is
+// stopping it: the turn goes on, nothing is retried.
+func (h *Host) reattach(e *entry) {
+	e.mu.Lock()
+	want := e.rec.Active && !e.stopping
+	e.stopping = false
+	e.mu.Unlock()
+	k, ok := e.s.(agent.Keeper)
+	if !want || !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := h.quitCtx()
+		defer cancel()
+		if _, err := k.TakeOver(ctx); err != nil {
+			e.s.Log().Append(Event{Kind: EventOther, Text: "re-attach failed", Err: err.Error()})
+		}
+	}()
+}

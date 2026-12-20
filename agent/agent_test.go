@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +44,26 @@ func TestCapabilitiesJSON(t *testing.T) {
 	var back Capabilities
 	if err := json.Unmarshal(b, &back); err != nil || back != c {
 		t.Fatalf("round trip %s -> %+v (%v)", b, back, err)
+	}
+}
+
+func TestRecoveryMessageAndClone(t *testing.T) {
+	m := RecoveryMessage(Recovery{})
+	if !strings.Contains(m, "Check what actually took effect") || strings.Contains(m, "tool") {
+		t.Fatalf("%q", m)
+	}
+	long := json.RawMessage(`"` + strings.Repeat("x", 3000) + `"`)
+	m = RecoveryMessage(Recovery{InFlight: &ToolCall{Name: "Bash", Input: long}})
+	if !strings.Contains(m, "Bash") || !strings.Contains(m, "…") {
+		t.Fatalf("%q", m[:100])
+	}
+	if m := RecoveryMessage(Recovery{InFlight: &ToolCall{Name: "Read"}}); !strings.Contains(m, "input {}") {
+		t.Fatalf("%q", m)
+	}
+	r := Recovery{Blocker: &Approval{ID: "a"}, InFlight: &ToolCall{ID: "t", Input: json.RawMessage(`{}`)}}
+	c := r.Clone()
+	c.Blocker.ID, c.InFlight.ID = "b", "u"
+	if r.Blocker.ID != "a" || r.InFlight.ID != "t" {
+		t.Fatal("clone shares pointers")
 	}
 }

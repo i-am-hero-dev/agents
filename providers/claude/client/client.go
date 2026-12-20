@@ -953,7 +953,11 @@ func (c *Client) ended() {
 	c.busy.Store(false)
 	c.tasks, c.ownTurnDue = nil, false // the process took them with it
 	c.turnMu.Unlock()
-	c.enqueue(Event{Kind: EventExited, Err: c.exitErr()})
+	ev := Event{Kind: EventExited, Err: c.exitErr()}
+	if k, ok := c.proc.(interface{ AgentRuns() bool }); ok {
+		ev.Detached = k.AgentRuns()
+	}
+	c.enqueue(ev)
 	c.qmu.Lock()
 	c.qeof = true
 	c.qcond.Signal()

@@ -43,6 +43,7 @@ type Session struct {
 	cost     float64 // per turn
 	spent    float64
 	stopping bool         // stop runs: no new turn may start
+	crashed  bool         // Crash runs: turns end with no further event
 	running  int          // turns not yet ended
 	tasks    []agent.Task // background tasks running
 	Messages []string     // what was sent, in order (read under Lock)
@@ -207,12 +208,36 @@ func (s *Session) turn(ctx context.Context, text string) {
 			done.Outcome, done.Message = "deny", d.Message
 		}
 		s.log.Append(agent.Event{Kind: agent.EventApprovalDone, Approval: &done})
+		if s.isCrashed() {
+			return
+		}
 		if done.Outcome == "allow" {
 			call := &agent.ToolCall{ID: a.ID, Name: name, Input: a.Input}
 			s.log.Append(agent.Event{Kind: agent.EventToolUse, Tool: call})
 			s.log.Append(agent.Event{Kind: agent.EventToolResult, Tool: &agent.ToolCall{ID: a.ID, Output: "ran " + name}})
 		} else {
 			s.log.Append(agent.Event{Kind: agent.EventText, Text: "not allowed: " + done.Message})
+		}
+	} else if tool, ok := strings.CutPrefix(text, "hang "); ok {
+		// A tool call that never returns: it starts and waits until the
+		// turn is interrupted or the fake process crashes.
+		s.mu.Lock()
+		s.n++
+		id := fmt.Sprintf("call-%d", s.n)
+		s.mu.Unlock()
+		name, arg, _ := strings.Cut(tool, " ")
+		in, _ := json.Marshal(map[string]string{"command": arg})
+		s.log.Append(agent.Event{Kind: agent.EventToolUse, Tool: &agent.ToolCall{ID: id, Name: name, Input: in}})
+		<-ctx.Done()
+		if s.isCrashed() {
+			return
+		}
+		s.log.Append(agent.Event{Kind: agent.EventToolResult, Tool: &agent.ToolCall{ID: id, Output: "interrupted", IsError: true}})
+	} else if text == "quiet" {
+		// A turn that makes no progress until it is interrupted.
+		<-ctx.Done()
+		if s.isCrashed() {
+			return
 		}
 	} else if strings.Contains(text, "background task") {
 		s.mu.Lock()
@@ -429,3 +454,29 @@ func (s *Session) Close() error {
 }
 
 var _ agent.Session = (*Session)(nil)
+
+func (s *Session) isCrashed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.crashed
+}
+
+// Crash kills the fake process as a crash would: running turns end with no
+// turn end (an approval it waited on is cancelled), and EventExited carries
+// err. Its background tasks die with it.
+func (s *Session) Crash(err string) {
+	s.mu.Lock()
+	s.crashed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.turnCtx, s.cancel = nil, nil
+	s.mu.Unlock()
+	s.turns.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.crashed = false
+	s.running, s.tasks = 0, nil
+	s.log.Append(agent.Event{Kind: agent.EventExited, Err: err})
+	s.state = agent.StateIdle
+}

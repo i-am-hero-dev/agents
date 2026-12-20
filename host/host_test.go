@@ -496,7 +496,8 @@ func TestHostPendingApprovalAcrossRestart(t *testing.T) {
 			if crash {
 				// The watcher wrote the pending approval when it opened.
 				deadline := time.Now().Add(5 * time.Second)
-				for len(recordOf(t, reg, "a").Pending) == 0 {
+				// (and the turn's blocker: the watcher's last write)
+				for r := recordOf(t, reg, "a"); len(r.Pending) == 0 || r.Recovery == nil || r.Recovery.Blocker == nil; r = recordOf(t, reg, "a") {
 					if time.Now().After(deadline) {
 						t.Fatal("pending approval never saved")
 					}
@@ -514,8 +515,10 @@ func TestHostPendingApprovalAcrossRestart(t *testing.T) {
 			h2, _ := host.New(host.Config{Open: open, Registry: reg})
 			defer h2.Shutdown(ctx)
 			s2, _ := h2.Get("a")
-			evs, err := s2.Log().Since(s2.Log().Last() - 1)
-			if err != nil || len(evs) != 1 || evs[0].Kind != agent.EventApprovalDone {
+			// The turn waited on a person: it is closed, and the session
+			// waits for one (intervention), nothing is resumed.
+			evs, err := s2.Log().Since(s2.Log().Last() - 2)
+			if err != nil || len(evs) != 2 || evs[0].Kind != agent.EventApprovalDone || evs[1].Kind != agent.EventIntervention {
 				t.Fatalf("after restart: %+v %v", evs, err)
 			}
 			if d := evs[0].Approval; d.ID != a.ID || d.Outcome != "cancelled" || d.Message != host.RestartReason {

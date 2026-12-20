@@ -72,6 +72,10 @@ type Event struct {
 	// which one. Nil for the main agent.
 	Agent *AgentRef `json:"agent,omitempty"`
 	Err   string    `json:"error,omitempty"`
+	// Detached (EventExited): only the host's connection to the agent
+	// ended (Capabilities.Keep); the agent may run on, and a take-over
+	// reaches it again. Nothing is to be retried.
+	Detached bool `json:"detached,omitempty"`
 	// Raw is the provider's own record of the event (for Claude: the
 	// stream-json line), for a UI that wants more than the neutral fields.
 	Raw json.RawMessage `json:"raw,omitempty"`
