@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/i-am-hero-dev/agents/agent"
 )
@@ -79,7 +81,7 @@ func TestTurnCompletionWithdrawsAllPendingApprovals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.rpc, s.threadID, s.turnID = &rpc{}, "thread", "turn"
+	s.rpc, s.threadID, s.turnID, s.state = &rpc{}, "thread", "turn", agent.StateBusy
 	for _, id := range []string{`"first"`, "2", "3"} {
 		s.handle(message{ID: json.RawMessage(id), Method: "item/fileChange/requestApproval", Params: json.RawMessage(`{"threadId":"thread","turnId":"turn"}`)}, nil)
 	}
@@ -109,5 +111,83 @@ func TestTurnCompletionWithdrawsAllPendingApprovals(t *testing.T) {
 	}
 	if settled != 3 {
 		t.Fatalf("settled %d approvals, want 3", settled)
+	}
+}
+
+type observedWrite struct {
+	net.Conn
+	started chan struct{}
+}
+
+func (w observedWrite) Write(b []byte) (int, error) {
+	close(w.started)
+	return w.Conn.Write(b)
+}
+
+func TestBlockedSocketWritesLeaveSessionReadable(t *testing.T) {
+	for _, approvalResponse := range []bool{true, false} {
+		name := "unsupported request"
+		if approvalResponse {
+			name = "approval"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			client, peer := net.Pipe()
+			defer client.Close()
+			defer peer.Close()
+			_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+			started := make(chan struct{})
+			rpc := &rpc{s: &socket{Conn: observedWrite{Conn: client, started: started}}}
+			dir := t.TempDir()
+			s, err := Open(Config{ID: "test", Cwd: dir, Socket: filepath.Join(dir, "socket")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.rpc, s.threadID, s.state = rpc, "thread", agent.StateBusy
+			params := json.RawMessage(`{"threadId":"thread","requestId":1}`)
+			done := make(chan error, 1)
+			if approvalResponse {
+				s.handle(message{ID: json.RawMessage("1"), Method: "item/commandExecution/requestApproval", Params: params}, nil)
+				go func() { done <- s.Approve(ctx, "1", agent.Decision{Allow: true}) }()
+			} else {
+				go func() {
+					s.handle(message{ID: json.RawMessage("1"), Method: "unrecognized/request", Params: params}, nil)
+					done <- nil
+				}()
+			}
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("socket write did not start")
+			}
+			state := make(chan agent.State, 1)
+			go func() {
+				if approvalResponse {
+					s.handle(message{Method: "serverRequest/resolved", Params: params}, nil)
+				}
+				state <- s.State()
+			}()
+			select {
+			case got := <-state:
+				if got != agent.StateBusy {
+					t.Fatalf("state during the stalled write = %s", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stalled socket write blocked the session lock")
+			}
+			if _, err := peer.Read(make([]byte, 256)); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if approvalResponse {
+				events, err := s.Log().Since(0)
+				if err != nil || len(events) != 2 || events[1].Kind != agent.EventApprovalDone || events[1].Approval.Outcome != "allow" {
+					t.Fatalf("approval resolved during write: events=%+v, err=%v", events, err)
+				}
+			}
+		})
 	}
 }

@@ -100,6 +100,9 @@ func TestEmptyThreadReattach(t *testing.T) {
 	if got := second.ThreadID(); got != config.ThreadID {
 		t.Fatalf("thread changed to %q", got)
 	}
+	if got := second.Log().Last(); got != 0 {
+		t.Fatalf("failed attach logged %d events", got)
+	}
 }
 
 func TestDialRejectsHTTPWithoutUpgrade(t *testing.T) {

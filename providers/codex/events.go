@@ -19,9 +19,11 @@ type turn struct {
 }
 
 type approval struct {
-	id      json.RawMessage
-	value   agent.Approval
-	outcome string
+	id       json.RawMessage
+	value    agent.Approval
+	outcome  string
+	writing  bool
+	resolved bool
 }
 
 func convertParts(parts []agent.Part) ([]map[string]any, string, error) {
@@ -77,11 +79,22 @@ func (s *Session) handle(msg message, raw json.RawMessage) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.rpc == nil || p.ThreadID != s.threadID {
+	c := s.rpc
+	if c == nil || s.state == agent.StateIdle || p.ThreadID != s.threadID {
+		s.mu.Unlock()
 		return
 	}
 	e := agent.Event{Kind: agent.EventOther, Raw: raw}
+	if len(msg.ID) > 0 && msg.Method != "item/commandExecution/requestApproval" && msg.Method != "item/fileChange/requestApproval" {
+		s.log.Append(e)
+		s.mu.Unlock()
+		// Fail unsupported interactive requests promptly without granting anything.
+		if err := c.write(context.Background(), map[string]any{"id": msg.ID, "error": map[string]any{"code": -32601, "message": "unsupported server request"}}); err != nil {
+			_ = c.s.Close()
+		}
+		return
+	}
+	defer s.mu.Unlock()
 	switch msg.Method {
 	case "turn/started":
 		if s.turnID != p.Turn.ID {
@@ -143,16 +156,14 @@ func (s *Session) handle(msg message, raw json.RawMessage) {
 		s.approvalOrder = append(s.approvalOrder, id)
 		e.Kind, e.Approval = agent.EventApproval, &a
 	case "serverRequest/resolved":
-		s.finishApproval(string(p.RequestID))
-		return
-	default:
-		// Fail unsupported interactive requests promptly without granting anything.
-		if len(msg.ID) > 0 {
-			err := s.rpc.write(context.Background(), map[string]any{"id": msg.ID, "error": map[string]any{"code": -32601, "message": "unsupported server request"}})
-			if err != nil {
-				_ = s.rpc.s.Close()
-			}
+		id := string(p.RequestID)
+		if a := s.pending[id]; a != nil && a.writing {
+			// The receipt can reach the reader before the writer returns.
+			a.resolved = true
+		} else {
+			s.finishApproval(id)
 		}
+		return
 	}
 	s.log.Append(e)
 }
@@ -204,22 +215,37 @@ func (s *Session) Approve(ctx context.Context, id string, d agent.Decision) erro
 	s.ops.Lock()
 	defer s.ops.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	a := s.pending[id]
-	if a == nil || a.outcome != "" || s.rpc == nil {
+	a, c := s.pending[id], s.rpc
+	if a == nil || a.outcome != "" || c == nil {
+		s.mu.Unlock()
 		return agent.ErrUnknownApproval
 	}
 	if len(d.Input) != 0 {
+		s.mu.Unlock()
 		return errors.New("codex: approval cannot replace tool arguments")
 	}
+	requestID := a.id
+	a.writing = true
+	s.mu.Unlock()
+
 	decision, outcome := "decline", "deny"
 	if d.Allow {
 		decision, outcome = "accept", "allow"
 	}
-	if err := s.rpc.write(ctx, map[string]any{"id": a.id, "result": map[string]string{"decision": decision}}); err != nil {
-		_ = s.rpc.s.Close()
-		return err
+	err := c.write(ctx, map[string]any{"id": requestID, "result": map[string]string{"decision": decision}})
+	s.mu.Lock()
+	if s.rpc == c && s.pending[id] == a {
+		a.writing = false
+		if err == nil {
+			a.outcome = outcome
+		}
+		if a.resolved {
+			s.finishApproval(id)
+		}
 	}
-	a.outcome = outcome
-	return nil
+	s.mu.Unlock()
+	if err != nil {
+		_ = c.s.Close()
+	}
+	return err
 }

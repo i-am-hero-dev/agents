@@ -324,6 +324,7 @@ func (s *Session) disconnected(err error) {
 	if s.rpc == nil {
 		return
 	}
+	attached := s.state == agent.StateLive || s.state == agent.StateBusy
 	s.rpc = nil
 	s.turnID = ""
 	s.turnText = ""
@@ -331,7 +332,9 @@ func (s *Session) disconnected(err error) {
 	clear(s.pending)
 	s.approvalOrder = nil
 	s.state = agent.StateIdle
-	s.log.Append(agent.Event{Kind: agent.EventExited, Err: err.Error()})
+	if attached {
+		s.log.Append(agent.Event{Kind: agent.EventExited, Err: err.Error()})
+	}
 }
 
 func (s *Session) Stop(ctx context.Context) error {

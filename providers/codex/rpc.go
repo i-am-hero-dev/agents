@@ -83,6 +83,11 @@ func (c *rpc) call(ctx context.Context, method string, params any, apply func(js
 		return err
 	}
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, key)
+		c.mu.Unlock()
+	}()
 	if err := c.write(ctx, map[string]any{"id": c.next, "method": method, "params": params}); err != nil {
 		_ = c.s.Close()
 		return err

@@ -153,6 +153,12 @@ func TestRPCTransportFailure(t *testing.T) {
 			if err := <-request; err == nil {
 				t.Fatal("failed RPC reported success")
 			}
+			c.mu.Lock()
+			pending := len(c.pending)
+			c.mu.Unlock()
+			if pending != 0 {
+				t.Fatalf("failed RPC left %d pending callbacks", pending)
+			}
 			if mode != "write failure" {
 				select {
 				case err := <-closed:
