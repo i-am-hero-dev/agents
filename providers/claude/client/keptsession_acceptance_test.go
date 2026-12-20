@@ -238,6 +238,13 @@ func TestKeeper_SessionControllerLost(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the fenced client did not end")
 	}
+	// An explicit TakeOver, with no new prompt, reconnects.
+	if ok, err := s.TakeOver(ctx); !ok || err != nil {
+		t.Fatalf("take over after the lost connection: %v %v", ok, err)
+	}
+	if c2 := s.cur.Load(); c2 == nil || c2 == c || isDone(c2) {
+		t.Fatal("no live client after the take-over")
+	}
 	turn, err := s.Query(ctx, "What is the code word?", nil)
 	if err != nil {
 		t.Fatal(err)

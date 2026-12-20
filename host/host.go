@@ -364,6 +364,12 @@ func (h *Host) Commit(id string, seq int64) error {
 		e.mu.Unlock()
 		return nil // already past it (a late commit of an older event), or saved
 	}
+	if prev != nil && prev.Keeper == src.Keeper && (src.Seq < prev.Seq || src.Seq == prev.Seq && src.Part <= prev.Part) {
+		// A later log event with an earlier Source (a pending approval
+		// announced again at attach): the journal cursor never moves back.
+		e.mu.Unlock()
+		return nil
+	}
 	c := *src
 	e.spec.Committed, e.spec.CommittedAt = &c, seq
 	e.mu.Unlock()

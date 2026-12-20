@@ -213,15 +213,7 @@ func (s *Session) ensure(ctx context.Context) (*Client, error) {
 		if !isDone(c) {
 			return c, nil
 		}
-		_ = c.Close() // reap the dead one; its exit was already reported
-		s.cur.Store(nil)
-		if s.cfg.Keeper != nil {
-			// A kept Client ends when its agent exits or when only its
-			// connection to the keeper was lost (fenced, fell behind): the
-			// agent may run on. Take the journals over again; a new keeper
-			// starts only once every earlier agent is seen to have ended.
-			s.keptTaken = false
-		}
+		s.dropDead(c)
 	}
 	locked := false // this call took the lock: drop it again if New fails
 	if s.cfg.LockDir != "" && s.lock == nil {
@@ -766,8 +758,11 @@ func (s *Session) TakeOver(ctx context.Context) (bool, error) {
 	if s.closed {
 		return false, errors.New("client: session is closed")
 	}
-	if c := s.cur.Load(); c != nil && !isDone(c) {
-		return true, nil
+	if c := s.cur.Load(); c != nil {
+		if !isDone(c) {
+			return true, nil
+		}
+		s.dropDead(c)
 	}
 	if s.cfg.Keeper == nil || s.keptTaken {
 		return false, nil
@@ -790,4 +785,17 @@ func (s *Session) TakeOver(ctx context.Context) (bool, error) {
 		s.armIdleLocked()
 	}
 	return c != nil, err
+}
+
+// dropDead reaps a Client that ended. Callers hold s.mu. A kept Client ends
+// when its agent exits or when only its connection to the keeper was lost
+// (fenced, fell behind): the agent may run on, so the journals are taken
+// over again; a new keeper starts only once every earlier agent is seen to
+// have ended.
+func (s *Session) dropDead(c *Client) {
+	_ = c.Close() // its exit was already reported
+	s.cur.Store(nil)
+	if s.cfg.Keeper != nil {
+		s.keptTaken = false
+	}
 }

@@ -932,3 +932,34 @@ func TestCommitAcrossKeepersNeverRewinds(t *testing.T) {
 		t.Fatalf("in memory %+v", got)
 	}
 }
+
+// An event appended later but carrying an older Source of the same keeper
+// (a pending approval announced again) does not move the cursor back.
+func TestCommitOlderSourceSameKeeper(t *testing.T) {
+	reg, err := host.OpenRegistry(filepath.Join(t.TempDir(), "reg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(spec host.Spec) (agent.Session, error) { return hosttest.New(spec.ID), nil }
+	h, err := host.New(host.Config{Open: open, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, err := h.Create(host.Spec{ID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := s.Log().Append(agent.Event{Kind: agent.EventText, Source: &agent.Source{Keeper: "k", Seq: 20}})
+	again := s.Log().Append(agent.Event{Kind: agent.EventApproval, Source: &agent.Source{Keeper: "k", Seq: 5}})
+	if err := h.Commit("c", newer.Seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Commit("c", again.Seq); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ := reg.Load()
+	if c := recs[0].Spec.Committed; c == nil || c.Seq != 20 {
+		t.Fatalf("committed %+v", c)
+	}
+}
