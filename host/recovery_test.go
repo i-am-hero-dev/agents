@@ -443,3 +443,104 @@ func TestReattachOnDetachedExit(t *testing.T) {
 		}
 	}
 }
+
+// A question (AskUserQuestion) reaches the host as an approval; lost
+// mid-wait, the turn goes to intervention, not to a resume.
+func TestRecoverQuestionLostMidWait(t *testing.T) {
+	var f fakes
+	h, _ := host.New(host.Config{Open: f.open})
+	defer h.Shutdown(context.Background())
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(context.Background(), "a", "tool AskUserQuestion"); err != nil {
+		t.Fatal(err)
+	}
+	waitApproval(t, s)
+	f.get("a").Crash("signal: killed")
+	waitEvent(t, s, agent.EventIntervention, 1, func(e agent.Event) bool { return strings.Contains(e.Text, "AskUserQuestion") })
+	if st := h.List()[0].State; st != agent.StateIntervention {
+		t.Fatalf("state %s", st)
+	}
+}
+
+// A person's Retry starts the cap afresh: after the cap failed the turn,
+// Retry and one more loss resume again instead of failing at once.
+func TestRetryResetsAttempts(t *testing.T) {
+	reg, _ := host.OpenRegistry(t.TempDir())
+	var f fakes
+	h, _ := host.New(host.Config{Open: f.open, Registry: reg, MaxRecoveries: 1,
+		RecoveryMessage: func(agent.Recovery) string { return "hang Bash make" }})
+	defer h.Shutdown(context.Background())
+	ctx := context.Background()
+	s, _ := h.Create(host.Spec{ID: "a"})
+	if err := h.Send(ctx, "a", "hang Bash make"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	f.get("a").Crash("x")
+	waitEvent(t, s, agent.EventToolUse, 2, nil)
+	f.get("a").Crash("x")
+	waitEvent(t, s, agent.EventIntervention, 1, nil)
+	waitRecord(t, reg, "a", func(r host.Record) bool { return r.Recovery != nil && r.Recovery.Failed != "" })
+
+	if err := h.Retry(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	r := waitRecord(t, reg, "a", func(r host.Record) bool {
+		return r.Recovery != nil && r.Recovery.Failed == "" && r.Recovery.Attempts == 1
+	})
+	if r.Recovery.Attempts != 1 {
+		t.Fatalf("attempts %d", r.Recovery.Attempts)
+	}
+	waitEvent(t, s, agent.EventToolUse, 3, nil)
+	f.get("a").Crash("x")
+	// Cap is 1 and Attempts was reset to 1 by Retry, so this loss fails again,
+	// but only after Retry's own resume ran (3rd tool use above).
+	waitEvent(t, s, agent.EventIntervention, 2, nil)
+}
+
+// A resume that cannot start marks the turn failed in the record, and a
+// person's Send lifts the hold in the record at once.
+func TestRecoverResumeFailedAndPersonSaves(t *testing.T) {
+	reg, _ := host.OpenRegistry(t.TempDir())
+	var f2 fakes
+	h, _ := host.New(host.Config{Registry: reg, Open: func(spec host.Spec) (agent.Session, error) {
+		s, _ := f2.open(spec)
+		s.(*hosttest.Session).SetTurnCost(5)
+		return s, nil
+	}})
+	defer h.Shutdown(context.Background())
+	ctx := context.Background()
+	s, _ := h.Create(host.Spec{ID: "b", MaxCostUSD: 4})
+	turnDone(t, h, "b", "costly")
+	if err := h.SetMaxCost("b", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Send(ctx, "b", "hang Bash y"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 1, nil)
+	if err := h.SetMaxCost("b", 1); err != nil {
+		t.Fatal(err)
+	}
+	f2.get("b").Crash("killed")
+	r := waitRecord(t, reg, "b", func(r host.Record) bool {
+		return r.Recovery != nil && strings.HasPrefix(r.Recovery.Failed, "resume failed")
+	})
+	if r.Recovery.Failed == "" {
+		t.Fatal("not failed")
+	}
+	// Retry fails to start too: the hold and the count are put back.
+	if err := h.Retry(ctx, "b"); err == nil {
+		t.Fatal("retry over the cap")
+	}
+	r = recordOf(t, reg, "b")
+	if !strings.HasPrefix(r.Recovery.Failed, "resume failed") || r.Recovery.Attempts != 1 {
+		t.Fatalf("not restored: %+v", r.Recovery)
+	}
+	// A person's Send over the cap is refused, but the hold is lifted and saved.
+	_ = h.Send(ctx, "b", "again")
+	r = recordOf(t, reg, "b")
+	if r.Recovery != nil && (r.Recovery.Failed != "" || r.Recovery.Intervention != "") {
+		t.Fatalf("record keeps the hold: %+v", r.Recovery)
+	}
+}

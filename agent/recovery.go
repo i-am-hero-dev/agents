@@ -30,7 +30,11 @@ type Recovery struct {
 	Active bool `json:"active,omitempty"`
 	// UserStop: a person stopped (interrupted) the running turn.
 	UserStop bool `json:"user_stop,omitempty"`
-	// Blocker is the approval or question the turn waits on, if any.
+	// Blocker is the approval or question the turn waits on, if any. Only
+	// an EventApproval sets it; a provider reports a question as an approval
+	// (claudehost does for AskUserQuestion). There is no event for a wait on
+	// a secret: a provider that waits on a secret must report it as an
+	// approval to be treated as person-blocked.
 	Blocker *Approval `json:"blocker,omitempty"`
 	// InFlight is the main agent's tool call that started and has no
 	// result (no receipt) yet.

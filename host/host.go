@@ -1155,8 +1155,12 @@ func (h *Host) Shutdown(ctx context.Context) error {
 func (h *Host) personActs(id string) {
 	if e, err := h.entry(id); err == nil {
 		e.mu.Lock()
+		held := e.rec.Intervention != "" || e.rec.Failed != ""
 		e.rec.Intervention, e.rec.Failed = "", ""
 		e.mu.Unlock()
+		if held {
+			h.saved(e) // the record must not keep the hold a person lifted
+		}
 	}
 }
 

@@ -20,6 +20,12 @@ import (
 //     with a self-check message (Config.RecoveryMessage), at most
 //     MaxRecoveries times per turn; after that the session is failed.
 //
+// What counts as "waited on a person": an approval event (EventApproval).
+// claudehost reports a question (AskUserQuestion) as an approval, so it is
+// covered. There is no event for a wait on a secret: a provider that waits
+// on a secret must report it as an approval to be treated as person-blocked;
+// otherwise its lost turn is resumed with the self-check message.
+//
 // The turn's state (agent.Recovery) is saved in the registry before
 // anything is resumed, so the count holds across host restarts.
 
@@ -157,7 +163,9 @@ func (h *Host) recover(e *entry, why string) {
 		if err := h.start(ctx, e.spec.ID, func(s Session) error { return s.Send(ctx, msg) }, true); err != nil {
 			e.mu.Lock()
 			e.recovering = false
+			e.rec.Failed = fmt.Sprintf("resume failed: %v", err)
 			e.mu.Unlock()
+			h.saved(e) // not Active with no hold: a person decides
 			e.s.Log().Append(Event{Kind: EventOther, Text: "recovery failed", Err: err.Error()})
 		}
 	}()
@@ -165,7 +173,10 @@ func (h *Host) recover(e *entry, why string) {
 
 // Retry is a person's go-ahead for a session in intervention (or failed):
 // the conversation is resumed with the self-check message, and anything
-// the agent needs approved it asks for again, under a new id.
+// the agent needs approved it asks for again, under a new id. A person's
+// go-ahead is a fresh start for the cap: Attempts is reset to 0 before this
+// attempt is counted (so it becomes 1). If the start fails, the hold, the
+// attempt count and the record are put back as they were.
 func (h *Host) Retry(ctx context.Context, id string) error {
 	e, err := h.entry(id)
 	if err != nil {
@@ -177,8 +188,9 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("host: %s: nothing to retry", id)
 	}
+	prev := *r
 	r.Intervention, r.Failed = "", ""
-	r.Attempts++
+	r.Attempts = 1
 	e.recovering = true
 	msg := h.recoveryMessage(r.Clone())
 	e.mu.Unlock()
@@ -190,7 +202,9 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	if err != nil {
 		e.mu.Lock()
 		e.recovering = false
+		e.rec.Intervention, e.rec.Failed, e.rec.Attempts = prev.Intervention, prev.Failed, prev.Attempts
 		e.mu.Unlock()
+		h.saved(e)
 	}
 	return err
 }

@@ -374,10 +374,24 @@ func finish(t *testing.T, hs hostSetup) {
 	if err := consume(ctx, h, id, -1, hs.Consumer, func(int, agent.EventKind, string) {}); err != nil {
 		t.Fatal(err)
 	}
-	spent := h.List()[0].SpentUSD
 	if err := h.Shutdown(ctx); err != nil { // detaches: the agent runs on
 		t.Fatal(err)
 	}
+	// Frozen now: the turns this host saw and what it counted. The CLI can
+	// take a turn of its own after the first (it does when the Bash call
+	// ends as a task), so the host may have counted more than the one turn
+	// consume waited for; the reference must cover the same turns.
+	spent := h.List()[0].SpentUSD
+	turns := 0
+	if s, err := h.Get(id); err == nil {
+		evs, _ := s.Log().Since(oldest(s.Log()))
+		for _, e := range evs {
+			if e.Kind == agent.EventTurnEnd {
+				turns++
+			}
+		}
+	}
+	turns = max(turns, 1)
 
 	// The reference: a host with no commit point replays everything.
 	ref := hs
@@ -385,15 +399,19 @@ func finish(t *testing.T, hs hostSetup) {
 	copyRegistry(t, hs.Registry, ref.Registry)
 	h3 := ref.open(t)
 	defer h3.Shutdown(context.Background())
-	evs := waitTurnEnd(t, h3, id)
+	evs := waitTurnEnds(t, h3, id, turns)
 	var want []string
 	var cost float64
+	first := true // the consumer followed up to the first turn end only
 	for _, e := range evs {
-		if e.Source != nil {
+		if e.Source != nil && first {
 			want = append(want, srcKey(e.Source))
 		}
-		if e.Kind == agent.EventTurnEnd && e.Turn != nil {
-			cost += e.Turn.CostUSD
+		if e.Kind == agent.EventTurnEnd {
+			first = false
+			if e.Turn != nil {
+				cost += e.Turn.CostUSD
+			}
 		}
 	}
 	// Each turn's cost is counted once, whatever the crash.
@@ -441,6 +459,11 @@ func finish(t *testing.T, hs hostSetup) {
 }
 
 func waitTurnEnd(t *testing.T, h *host.Host, id string) []agent.Event {
+	return waitTurnEnds(t, h, id, 1)
+}
+
+// waitTurnEnds replays the session until its n-th turn end.
+func waitTurnEnds(t *testing.T, h *host.Host, id string, n int) []agent.Event {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -456,7 +479,9 @@ func waitTurnEnd(t *testing.T, h *host.Host, id string) []agent.Event {
 	for e := range ch {
 		out = append(out, e)
 		if e.Kind == agent.EventTurnEnd {
-			return out
+			if n--; n == 0 {
+				return out
+			}
 		}
 	}
 	t.Fatalf("no turn end in the replay: %v", ctx.Err())
