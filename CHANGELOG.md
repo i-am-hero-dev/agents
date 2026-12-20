@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-20
+
+### Added
+- A keeper can keep a Claude agent running across host restarts. The host can reattach and replay journaled events. A service manager can launch the keeper.
+- The host detects stalled turns and supports recovery after a lost turn. Kept sessions require explicit `Host.Retry` to resume a lost turn. Other sessions can resume automatically with a self-check.
+
+### Fixed
+- Provider conformance tests now check malformed input even when the provider lacks image support.
+
 ## [0.0.2] - 2026-12-19
 
 First public release.
@@ -28,5 +37,6 @@ First public release.
 - **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
 - `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
 
-[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.2...HEAD
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.3...HEAD
+[0.0.3]: https://github.com/i-am-hero-dev/agents/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/i-am-hero-dev/agents/releases/tag/v0.0.2
