@@ -337,21 +337,10 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 			took = !e.rec.Active
 			e.mu.Unlock()
 			if took {
-				return h.liftHold(e, "retry: the turn had already ended")
+				return h.liftIfSame(ctx, e, nil, hold0, turn0, "retry: the turn had already ended")
 			}
 		} else {
-			// Shutdown may have detached the agent while TakeOver ran, and
-			// TakeOver then attached it again: under opMu (Shutdown's lock)
-			// look again, and let go of it if the host is down.
-			e.opMu.Lock()
-			if h.isDown() {
-				err := k.Detach(ctx)
-				e.opMu.Unlock()
-				return errors.Join(ErrShutdown, err)
-			}
-			e.opMu.Unlock()
-			h.wantTrim() // the agent may run past MaxLive now, as after a start
-			return h.liftHold(e, "retry: the kept agent is still running")
+			return h.liftIfSame(ctx, e, k, hold0, turn0, "retry: the kept agent is still running")
 		}
 	}
 	// The last step is atomic with respect to Send (which lifts a hold under
@@ -390,6 +379,37 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 		h.wantTrim()
 	}
 	return err
+}
+
+// liftIfSame ends a hold-only Retry. Under opMu (Send, Shutdown and the
+// self-check branch of Retry take it too) it looks again: if the host is
+// down, a keeper TakeOver attached is let go (k may be nil); if the hold or
+// the turn is not the one Retry started from, a person's Send got there
+// first and the newer hold is left alone ("nothing to retry"; an attached
+// keeper stays, it is the live agent of the newer turn too). A hold that is
+// gone already (a replayed journal began a turn) is not an error. Else the
+// hold is lifted.
+func (h *Host) liftIfSame(ctx context.Context, e *entry, k agent.Keeper, startHold string, startTurn int64, note string) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	if h.isDown() {
+		if k == nil {
+			return ErrShutdown
+		}
+		return errors.Join(ErrShutdown, k.Detach(ctx))
+	}
+	e.mu.Lock()
+	now := e.rec.Intervention + "\x00" + e.rec.Failed
+	same := now == startHold && e.rec.Turn == startTurn
+	e.mu.Unlock()
+	if now == "\x00" {
+		return nil // already lifted (the replayed journal began a turn): nothing to lift
+	}
+	if !same {
+		return fmt.Errorf("host: %s: nothing to retry", e.spec.ID)
+	}
+	h.wantTrim() // the agent may run past MaxLive now, as after a start
+	return h.liftHold(e, note)
 }
 
 // liftHold clears the hold and saves; a failed save puts the hold back.

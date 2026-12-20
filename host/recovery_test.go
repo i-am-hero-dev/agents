@@ -1164,3 +1164,62 @@ func TestRetryShutdownDuringTakeOver(t *testing.T) {
 		t.Fatalf("messages: %d, want 1 (no self-check)", n)
 	}
 }
+
+// retryLosesToNewIntervention: Retry's first TakeOver blocks; meanwhile a
+// person's Send starts a new turn that loses its process and gets its own
+// intervention. Retry must return "nothing to retry" and leave that newer
+// hold set, in memory and in the saved record. firstTake is the first
+// TakeOver's answer; endTurn also ends the newer turn before Retry goes on.
+func retryLosesToNewIntervention(t *testing.T, firstTake bool, endTurn bool) {
+	ctx := context.Background()
+	reg, _ := newReg(t)
+	k := &keptFake{Session: hosttest.New("a")}
+	h, s := keptIntervention(t, k, host.Config{Registry: reg})
+	defer h.Shutdown(ctx)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	k.take = func() (bool, error) {
+		if calls.Add(1) == 1 { // Retry's own
+			close(entered)
+			<-release
+			return firstTake, nil
+		}
+		return false, errors.New("gone") // the watcher's: the agent is lost
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- h.Retry(ctx, "a") }()
+	<-entered
+	if err := h.Send(ctx, "a", "hang Bash y"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 2, nil)
+	s.Log().Append(agent.Event{Kind: agent.EventExited, Detached: true})
+	waitEvent(t, s, agent.EventIntervention, 2, nil)
+	if endTurn {
+		s.Log().Append(agent.Event{Kind: agent.EventTurnEnd})
+	}
+	waitRecord(t, reg, "a", func(r host.Record) bool {
+		return r.Recovery != nil && r.Recovery.Intervention != "" && r.Recovery.Turn == 2 &&
+			(r.Recovery.Active != endTurn)
+	})
+	close(release)
+	if err := <-errc; err == nil || !strings.Contains(err.Error(), "nothing to retry") {
+		t.Fatalf("Retry: %v", err)
+	}
+	if r := recordOf(t, reg, "a"); r.Recovery == nil || r.Recovery.Intervention == "" {
+		t.Fatalf("the newer hold was cleared in the record: %+v", r.Recovery)
+	}
+	// In memory too: the newer hold is still there to retry.
+	if err := h.Retry(ctx, "a"); err != nil && strings.Contains(err.Error(), "nothing to retry") {
+		t.Fatalf("the newer hold was cleared in memory: %v", err)
+	}
+}
+
+func TestRetryTookOverLosesToNewIntervention(t *testing.T) {
+	retryLosesToNewIntervention(t, true, false)
+}
+
+func TestRetryTurnEndedLosesToNewIntervention(t *testing.T) {
+	retryLosesToNewIntervention(t, false, true)
+}
