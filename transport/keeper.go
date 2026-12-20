@@ -226,22 +226,31 @@ func (p *KeeperProcess) next(ctx context.Context) (Line, error) {
 			p.end(nil, err)
 			return Line{}, p.endOr(io.EOF)
 		}
-		switch r.Kind {
-		case keeper.KindOut:
-			return Line{Seq: r.Seq, Text: []byte(r.Line)}, nil
-		case keeper.KindPartial:
-			return Line{Seq: r.Seq, Text: []byte(r.Line), Partial: true}, nil
-		case keeper.KindIn:
-			return Line{Seq: r.Seq, Text: []byte(r.Line), In: true, Note: r.Note}, nil
-		case keeper.KindDone:
-			return Line{Seq: r.Seq, Done: true, Ref: r.Ref, Failed: r.Code != ""}, nil
-		case keeper.KindEOF, keeper.KindSignal:
-			return Line{Seq: r.Seq, Meta: true}, nil
-		case keeper.KindExit:
+		if r.Kind == keeper.KindExit {
 			p.end(r.Exit, nil)
 			return Line{}, io.EOF
 		}
+		if l, ok := lineOf(r); ok {
+			return l, nil
+		}
 	}
+}
+
+// lineOf is the Line of a journal record other than the exit.
+func lineOf(r keeper.Record) (Line, bool) {
+	switch r.Kind {
+	case keeper.KindOut:
+		return Line{Seq: r.Seq, Text: []byte(r.Line)}, true
+	case keeper.KindPartial:
+		return Line{Seq: r.Seq, Text: []byte(r.Line), Partial: true}, true
+	case keeper.KindIn:
+		return Line{Seq: r.Seq, Text: []byte(r.Line), In: true, Note: r.Note}, true
+	case keeper.KindDone:
+		return Line{Seq: r.Seq, Done: true, Ref: r.Ref, Failed: r.Code != ""}, true
+	case keeper.KindEOF, keeper.KindSignal:
+		return Line{Seq: r.Seq, Meta: true}, true
+	}
+	return Line{}, false
 }
 
 func (p *KeeperProcess) endOr(def error) error {
@@ -400,3 +409,80 @@ var ErrDetached = errors.New("transport: detached from the keeper")
 
 // State is nil: the agent is the keeper's child.
 func (p *KeeperProcess) State() *os.ProcessState { return nil }
+
+// JournalProcess is a kept agent whose keeper is gone (it lingered out,
+// crashed or was killed): its journal, read from the file, as a finished
+// Process. A client replays it like a live one and gets the events after
+// its Committed; nothing can be written.
+type JournalProcess struct {
+	dir  string
+	recs []keeper.Record
+	i    int
+	exit *keeper.Exit
+}
+
+// OpenJournal reads the journal in dir. The agent is taken as ended: with
+// no exit record (the keeper died with it) the end is a lost connection.
+func OpenJournal(dir string) (*JournalProcess, error) {
+	recs, err := keeper.ReadJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	j := &JournalProcess{dir: dir, recs: recs}
+	for _, r := range recs {
+		if r.Kind == keeper.KindExit {
+			j.exit = r.Exit
+		}
+	}
+	if j.exit == nil {
+		j.exit, _ = keeper.ReadExit(dir)
+	}
+	return j, nil
+}
+
+func (j *JournalProcess) Dir() string  { return j.dir }
+func (j *JournalProcess) After() int64 { return 0 }
+func (j *JournalProcess) Epoch() int64 { return 0 }
+
+// Snapshot: ended, nothing pending (no agent is left to answer).
+func (j *JournalProcess) Snapshot() keeper.Snapshot {
+	var last int64
+	if n := len(j.recs); n > 0 {
+		last = j.recs[n-1].Seq
+	}
+	return keeper.Snapshot{LastSeq: last, Exit: j.exit}
+}
+
+// NextLine implements LineSource; io.EOF after the last record.
+func (j *JournalProcess) NextLine(context.Context) (Line, error) {
+	for j.i < len(j.recs) {
+		r := j.recs[j.i]
+		j.i++
+		if l, ok := lineOf(r); ok {
+			return l, nil
+		}
+	}
+	return Line{}, io.EOF
+}
+
+func (j *JournalProcess) Stdin() io.WriteCloser { return journalStdin{} }
+func (j *JournalProcess) Stdout() io.Reader     { return nil }
+
+// Wait reports how the agent ended, as KeeperProcess.Wait does.
+func (j *JournalProcess) Wait() error {
+	if j.exit == nil {
+		return errors.New("transport: the keeper ended without recording the agent's exit")
+	}
+	if j.exit.Code != 0 || j.exit.Signal != "" {
+		return &KeeperExitError{Exit: *j.exit}
+	}
+	return nil
+}
+func (j *JournalProcess) Stop(time.Duration, <-chan struct{}) {}
+func (j *JournalProcess) State() *os.ProcessState             { return nil }
+func (j *JournalProcess) Detach() error                       { return nil }
+
+type journalStdin struct{}
+
+func (journalStdin) Write([]byte) (int, error) { return 0, keeper.ErrExited }
+func (journalStdin) Close() error              { return nil }

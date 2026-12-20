@@ -3,26 +3,55 @@ package client
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/i-am-hero-dev/agents/keeper"
+	"github.com/i-am-hero-dev/agents/transport"
 )
 
-// A Session with a Keeper: Detach leaves the agent running, a later
-// Session with the same Keeper.Dir takes it over (TakeOver, or its first
-// Send) and the conversation goes on; Committed limits what is emitted
-// again. A take-over of an agent that exited while detached delivers its
-// last events, then a new process resumes the conversation.
+// keptBase is a Keeper for a Session: Dir is a base directory, each process
+// gets a numbered one under it. Cleanup kills every agent left.
+func keptBase(t *testing.T) transport.Keeper {
+	t.Helper()
+	k := keptTransport(t)
+	k.Dir = filepath.Dir(k.Dir) + "/s"
+	k.Linger = 300 * time.Millisecond
+	t.Cleanup(func() {
+		dirs, _, _ := keeperDirs(k.Dir)
+		for _, d := range dirs {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if c, err := keeper.Attach(ctx, d, 0); err == nil {
+				_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
+				c.Close()
+			}
+			cancel()
+		}
+	})
+	return k
+}
+
+// A Session with a Keeper across hosts:
+//   - Detach leaves the agent running; a later Session takes it over and
+//     emits only what follows the commit point.
+//   - A cancelled take-over deletes nothing.
+//   - The agent ends while detached and its keeper lingers out: the next
+//     Session reads the journal from the file and delivers the uncommitted
+//     tail, again after a second crash before the commit; only a commit on
+//     a newer keeper retires that journal.
 func TestKeeper_SessionTakeOver(t *testing.T) {
 	env := fakeClaude(t, memoryModel)
-	kt := keptTransport(t)
+	kt := keptBase(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	wd := t.TempDir()
 	id := NewSessionID()
-	open := func(log *keptLog, committed func(string) int64) *Session {
+	var commitID string
+	var commitSeq int64
+	committed := func() (string, int64) { return commitID, commitSeq }
+	open := func(log *keptLog) *Session {
 		k := kt
 		s, err := OpenSession(SessionConfig{
 			Config: Config{Model: "haiku", WorkDir: wd, Env: env, OnEvent: log.add},
@@ -33,43 +62,50 @@ func TestKeeper_SessionTakeOver(t *testing.T) {
 		}
 		return s
 	}
+	dir1 := filepath.Join(kt.Dir, "1")
 
 	var log1 keptLog
-	s1 := open(&log1, nil)
+	s1 := open(&log1)
 	if ok, err := s1.TakeOver(ctx); ok || err != nil { // nothing to take over yet
 		t.Fatalf("take over of nothing: %v %v", ok, err)
 	}
 	if _, err := s1.Query(ctx, "Remember: the code word is ALPHA-42. Reply OK.", nil); err != nil {
 		t.Fatal(err)
 	}
-	var keeperID string
-	var committed int64
 	for _, e := range log1.all() {
 		if e.Seq > 0 {
-			keeperID, committed = e.Keeper, e.Seq
+			commitID, commitSeq = e.Keeper, e.Seq
 		}
 	}
-	if keeperID == "" || keeperID != KeeperID(kt.Dir) {
-		t.Fatalf("events carry keeper %q, dir has %q", keeperID, KeeperID(kt.Dir))
+	if commitID == "" || commitID != KeeperID(dir1) {
+		t.Fatalf("events carry keeper %q, dir 1 has %q", commitID, KeeperID(dir1))
 	}
 	if err := s1.Detach(ctx); err != nil {
 		t.Fatal(err)
 	}
 
+	// A take-over whose ctx is cancelled fails and deletes nothing.
+	var logX keptLog
+	sx := open(&logX)
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if _, err := sx.TakeOver(cctx); err == nil {
+		t.Fatal("a cancelled take-over succeeded")
+	}
+	if KeeperID(dir1) == "" {
+		t.Fatal("a cancelled take-over deleted the keeper directory")
+	}
+
 	var log2 keptLog
-	asked := ""
-	s2 := open(&log2, func(k string) int64 { asked = k; return committed })
+	s2 := open(&log2)
 	if ok, err := s2.TakeOver(ctx); !ok || err != nil {
 		t.Fatalf("take over: %v %v", ok, err)
 	}
 	if ok, err := s2.TakeOver(ctx); !ok || err != nil { // already running
 		t.Fatalf("second take over: %v %v", ok, err)
 	}
-	if asked != keeperID {
-		t.Fatalf("Committed asked for %q", asked)
-	}
 	for _, e := range log2.all() {
-		if e.Seq > 0 && e.Seq <= committed {
+		if e.Seq > 0 && e.Seq <= commitSeq {
 			t.Fatalf("committed event emitted again: %+v", e.Kind)
 		}
 	}
@@ -81,11 +117,8 @@ func TestKeeper_SessionTakeOver(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The agent exits while no host is attached.
-	c, err := keeper.Attach(ctx, kt.Dir, 1<<62)
-	if err != nil {
-		c, err = keeper.Attach(ctx, kt.Dir, 0)
-	}
+	// The agent ends while no host is attached, and its keeper goes too.
+	c, err := keeper.Attach(ctx, dir1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,38 +126,78 @@ func TestKeeper_SessionTakeOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
-	waitExit(t, kt.Dir)
+	waitGone(t, dir1)
 
-	var log3 keptLog
-	s3 := open(&log3, nil)
-	defer s3.Close()
-	if ok, err := s3.TakeOver(ctx); ok || err != nil {
-		t.Fatalf("take over of an exited agent: %v %v", ok, err)
+	// The second turn is not committed: two hosts in a row get it from the
+	// journal file (the first one crashes before committing).
+	for i := 0; i < 2; i++ {
+		var log3 keptLog
+		s3 := open(&log3)
+		if ok, err := s3.TakeOver(ctx); ok || err != nil {
+			t.Fatalf("take over of an ended agent: %v %v", ok, err)
+		}
+		var tail int
+		for _, e := range log3.all() {
+			if e.Seq > 0 && e.Seq <= commitSeq {
+				t.Fatalf("committed event emitted again: %+v", e.Kind)
+			}
+			if e.Kind == EventStream && strings.Contains(string(e.Stream.Raw), "ALPHA-42") {
+				tail++
+			}
+		}
+		if tail == 0 {
+			t.Fatalf("host %d: the uncommitted tail was not delivered (commit %d)", i, commitSeq)
+		}
+		if KeeperID(dir1) == "" {
+			t.Fatalf("host %d: the journal was deleted before its commit", i)
+		}
+		s3.Close() // no Detach, no commit: a crash for this purpose
 	}
-	if _, err := os.Stat(kt.Dir); !os.IsNotExist(err) {
-		t.Fatalf("the exited keeper's dir is still there: %v", err)
-	}
-	turn, err = s3.Query(ctx, "Repeat the code word.", nil)
+
+	// A new process resumes the conversation under keeper 2; once the
+	// consumer commits there, keeper 1's journal goes at the next start.
+	var log4 keptLog
+	s4 := open(&log4)
+	defer s4.Close()
+	turn, err = s4.Query(ctx, "Repeat the code word.", nil)
 	if err != nil || !strings.Contains(turn.Text, "ALPHA-42") {
 		t.Fatalf("a new process did not resume the conversation: %v %+v", err, turn)
 	}
-	// Its own process: Detach without a kept process running is Stop.
-	if err := s3.Stop(ctx); err != nil {
+	dir2 := filepath.Join(kt.Dir, "2")
+	if KeeperID(dir2) == "" {
+		t.Fatal("the new process has no keeper directory of its own")
+	}
+	for _, e := range log4.all() {
+		if e.Seq > 0 && e.Keeper == KeeperID(dir2) {
+			commitID, commitSeq = e.Keeper, e.Seq
+		}
+	}
+	if err := s4.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s3.Detach(ctx); err != nil {
+	if _, err := s4.Query(ctx, "Once more.", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir1); !os.IsNotExist(err) {
+		t.Fatalf("keeper 1's journal outlived the commit past it: %v", err)
+	}
+	if err := s4.Detach(ctx); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func waitExit(t *testing.T, dir string) {
+// waitGone waits until no keeper serves dir (it lingered out).
+func waitGone(t *testing.T, dir string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if e, err := keeper.ReadExit(dir); err == nil && e != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err := transport.Reattach(ctx, dir, 1<<62)
+		cancel()
+		if err != nil && keeperGone(err) {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatal("the agent did not exit")
+	t.Fatal("the keeper did not go")
 }

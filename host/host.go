@@ -43,6 +43,11 @@ type Spec struct {
 	// (Capabilities.Keep): taken over after a host restart, it emits only
 	// what follows (the Opener passes it on, e.g. claudehost.CommittedFrom).
 	Committed *agent.Source `json:"committed,omitempty"`
+	// Counted is, per keeper, the journal seq of the last turn result whose
+	// cost is in the record's SpentUSD (saved with it, from a Session that
+	// has SpentMark). The Opener passes it on (claudehost Config.Counted) so
+	// a result replayed after a restart is not counted twice.
+	Counted map[string]int64 `json:"counted,omitempty"`
 }
 
 // Opener opens a session from its Spec without starting the agent (the
@@ -147,8 +152,11 @@ type entry struct {
 	mu     sync.Mutex
 	active time.Time // last Send/Reacquire through the host
 
-	saveMu    sync.Mutex // one registry write per session at a time
-	stopWatch func()     // ends the watcher (see watch)
+	saveMu   sync.Mutex // one registry write per session at a time
+	commitMu sync.Mutex // one Commit at a time
+	// committedSaved: spec.Committed is in the registry (under mu).
+	committedSaved bool
+	stopWatch      func() // ends the watcher (see watch)
 
 	// opMu is held while an operation that may start the agent or a turn
 	// runs (start, change); eviction only stops a session whose opMu it
@@ -299,6 +307,18 @@ func (h *Host) saveWith(e *entry, pending []Approval) error {
 	// the log, not from an event the watcher may have missed.
 	spec.Existing = spec.Existing || e.s.Log().Seen(EventAccepted)
 	spent := e.spent()
+	if sm, ok := e.s.(interface {
+		SpentMark() (float64, map[string]int64)
+	}); ok {
+		// The cost and what it covers, read at once.
+		v, counted := sm.SpentMark()
+		e.mu.Lock()
+		spent = e.base + v
+		e.mu.Unlock()
+		if len(counted) > 0 {
+			spec.Counted = counted
+		}
+	}
 	if pending == nil {
 		pending = e.s.Pending()
 	}
@@ -330,16 +350,29 @@ func (h *Host) Commit(id string, seq int64) error {
 	if src == nil {
 		return nil
 	}
+	// One commit at a time; the watermark moves only once it is saved, so
+	// a retry after a failed write writes again.
+	e.commitMu.Lock()
+	defer e.commitMu.Unlock()
 	e.mu.Lock()
-	cur := e.spec.Committed
-	if cur != nil && cur.Keeper == src.Keeper && (cur.Seq > src.Seq || cur.Seq == src.Seq && cur.Part >= src.Part) {
+	prev := e.spec.Committed
+	if e.committedSaved && prev != nil && prev.Keeper == src.Keeper && (prev.Seq > src.Seq || prev.Seq == src.Seq && prev.Part >= src.Part) {
 		e.mu.Unlock()
-		return nil // already past it
+		return nil // already past it, and saved
 	}
 	c := *src
 	e.spec.Committed = &c
 	e.mu.Unlock()
-	return h.save(e)
+	if err := h.save(e); err != nil {
+		e.mu.Lock()
+		e.spec.Committed, e.committedSaved = prev, false
+		e.mu.Unlock()
+		return err
+	}
+	e.mu.Lock()
+	e.committedSaved = true
+	e.mu.Unlock()
+	return nil
 }
 
 // watch follows e's events for the session's life: it saves the record

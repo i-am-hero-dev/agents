@@ -46,7 +46,19 @@ type hostSetup struct {
 	// Commit, "commit" after Commit. Empty: it runs until killed.
 	CrashAt   int    `json:"crash_at"`
 	CrashWhen string `json:"crash_when"`
-	Prompt    string `json:"prompt"`
+	// CrashKind, when set, crashes at the first event of that kind instead
+	// of at event number CrashAt.
+	CrashKind agent.EventKind `json:"crash_kind,omitempty"`
+	Prompt    string          `json:"prompt"`
+	// Mode is the permission mode (default bypassPermissions).
+	Mode string `json:"mode,omitempty"`
+	// Approving: the model asks for a Bash call that the host must allow.
+	Approving bool `json:"approving,omitempty"`
+	kill      bool // the test SIGKILLs the host (not sent to the child)
+
+	// WaitSaved: before crashing, wait until the registry holds the turn's
+	// cost (the watcher saved it ahead of the consumer's commit).
+	WaitSaved bool `json:"wait_saved,omitempty"`
 }
 
 func (hs hostSetup) open(t testing.TB) *host.Host {
@@ -70,7 +82,7 @@ func (hs hostSetup) opener() host.Opener {
 		return Open(Config{SessionConfig: client.SessionConfig{
 			Config: client.Config{
 				Model: "haiku", WorkDir: hs.WorkDir, Env: hs.Env,
-				PermissionMode: "bypassPermissions",
+				PermissionMode: hs.mode(),
 			},
 			ID: spec.ID, Existing: spec.Existing,
 			Keeper: &transport.Keeper{
@@ -78,8 +90,15 @@ func (hs hostSetup) opener() host.Opener {
 				Dir: hs.KeeperDir, Tracker: "claude", Linger: 2 * time.Second,
 			},
 			Committed: CommittedFrom(spec.Committed),
-		}})
+		}, Counted: spec.Counted})
 	}
+}
+
+func (hs hostSetup) mode() string {
+	if hs.Mode != "" {
+		return hs.Mode
+	}
+	return "bypassPermissions"
 }
 
 // consumed is one line of the consumer file.
@@ -93,7 +112,7 @@ type consumed struct {
 // the consumer file and committing it, the way a hub does. It returns at
 // the turn end or when ctx ends; crash makes it exit the process at a set
 // point.
-func consume(ctx context.Context, h *host.Host, id string, after int64, file string, crash func(n int, when string)) error {
+func consume(ctx context.Context, h *host.Host, id string, after int64, file string, crash func(n int, kind agent.EventKind, when string)) error {
 	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -113,7 +132,7 @@ func consume(ctx context.Context, h *host.Host, id string, after int64, file str
 	n := 0
 	for e := range ch {
 		n++
-		crash(n, "before")
+		crash(n, e.Kind, "before")
 		b, _ := json.Marshal(consumed{Source: e.Source, Kind: e.Kind, Text: e.Text})
 		if _, err := f.Write(append(b, '\n')); err != nil {
 			return err
@@ -121,11 +140,11 @@ func consume(ctx context.Context, h *host.Host, id string, after int64, file str
 		if err := f.Sync(); err != nil {
 			return err
 		}
-		crash(n, "write")
+		crash(n, e.Kind, "write")
 		if err := h.Commit(id, e.Seq); err != nil {
 			return err
 		}
-		crash(n, "commit")
+		crash(n, e.Kind, "commit")
 		if e.Kind == agent.EventTurnEnd {
 			return nil
 		}
@@ -154,8 +173,15 @@ func childHost() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	crash := func(n int, when string) {
-		if n == hs.CrashAt && when == hs.CrashWhen {
+	crash := func(n int, kind agent.EventKind, when string) {
+		hit := n == hs.CrashAt
+		if hs.CrashKind != "" {
+			hit = kind == hs.CrashKind
+		}
+		if hit && when == hs.CrashWhen {
+			if hs.WaitSaved {
+				waitSpent(hs.Registry)
+			}
 			os.Exit(3) // a crash: no Shutdown, no detach
 		}
 	}
@@ -214,12 +240,29 @@ func srcKey(s *agent.Source) string {
 // setup, once the child has exited (crash) or, when kill is set, once it
 // consumed the tool call and was killed.
 func keptRun(t *testing.T, crashAt int, when string, kill bool) hostSetup {
+	return keptRunWith(t, crashAt, "", when, kill, false)
+}
+
+func keptRunWith(t *testing.T, crashAt int, crashKind agent.EventKind, when string, kill, approving bool) hostSetup {
+	return keptRunOpt(t, func(hs *hostSetup) {
+		hs.CrashAt, hs.CrashKind, hs.CrashWhen, hs.Approving = crashAt, crashKind, when, approving
+		hs.kill = kill
+	})
+}
+
+func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 	t.Helper()
 	if _, err := exec.LookPath("claude"); err != nil {
 		t.Skip("claude binary not on PATH")
 	}
 	home := t.TempDir()
-	srv := fakeapi.Start(t, slowModel)
+	var hs hostSetup
+	set(&hs)
+	model := slowModel
+	if hs.Approving {
+		model = approvalModel
+	}
+	srv := fakeapi.Start(t, model)
 	t.Cleanup(func() {
 		if len(srv.Requests()) == 0 {
 			t.Error("claude never reached the fake API")
@@ -230,17 +273,21 @@ func keptRun(t *testing.T, crashAt int, when string, kill bool) hostSetup {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(base) })
-	hs := hostSetup{
-		Registry: filepath.Join(base, "reg"), KeeperDir: filepath.Join(base, "k"),
-		WorkDir: t.TempDir(), Env: srv.Env(home), Consumer: filepath.Join(base, "consumer.jsonl"),
-		CrashAt: crashAt, CrashWhen: when, Prompt: "Run the slow command.",
+	hs.Registry, hs.KeeperDir = filepath.Join(base, "reg"), filepath.Join(base, "k")
+	hs.WorkDir, hs.Env, hs.Consumer = t.TempDir(), srv.Env(home), filepath.Join(base, "consumer.jsonl")
+	hs.Prompt = "Run the slow command."
+	if hs.Approving {
+		hs.Mode, hs.Prompt = "default", "Create the file."
 	}
 	t.Cleanup(func() { // the agent outlives its hosts by design; not this test
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if c, err := keeper.Attach(ctx, hs.KeeperDir, 0); err == nil {
-			_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
-			c.Close()
+		dirs, _ := filepath.Glob(filepath.Join(hs.KeeperDir, "*"))
+		for _, d := range dirs {
+			if c, err := keeper.Attach(ctx, d, 0); err == nil {
+				_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
+				c.Close()
+			}
 		}
 	})
 	b, _ := json.Marshal(hs)
@@ -255,7 +302,7 @@ func keptRun(t *testing.T, crashAt int, when string, kill bool) hostSetup {
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
 	deadline := time.After(2 * time.Minute)
-	if kill {
+	if hs.kill {
 		// Killed mid-turn: once the consumer has the tool call, while the
 		// command runs.
 	poll:
@@ -309,9 +356,25 @@ func finish(t *testing.T, hs hostSetup) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := consume(ctx, h, id, -1, hs.Consumer, func(int, string) {}); err != nil {
+	if hs.Approving {
+		// S5: the approval the agent asked for while no host was attached
+		// is pending here, by its request id; allowing it lets the turn go on.
+		s, err := h.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pend := s.Pending()
+		if len(pend) != 1 || pend[0].Tool != "Bash" || pend[0].ID == "" {
+			t.Fatalf("pending after the take-over: %+v", pend)
+		}
+		if err := s.Approve(ctx, pend[0].ID, agent.Decision{Allow: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := consume(ctx, h, id, -1, hs.Consumer, func(int, agent.EventKind, string) {}); err != nil {
 		t.Fatal(err)
 	}
+	spent := h.List()[0].SpentUSD
 	if err := h.Shutdown(ctx); err != nil { // detaches: the agent runs on
 		t.Fatal(err)
 	}
@@ -324,17 +387,32 @@ func finish(t *testing.T, hs hostSetup) {
 	defer h3.Shutdown(context.Background())
 	evs := waitTurnEnd(t, h3, id)
 	var want []string
+	var cost float64
 	for _, e := range evs {
 		if e.Source != nil {
 			want = append(want, srcKey(e.Source))
 		}
+		if e.Kind == agent.EventTurnEnd && e.Turn != nil {
+			cost += e.Turn.CostUSD
+		}
+	}
+	// Each turn's cost is counted once, whatever the crash.
+	if cost <= 0 || spent < cost-1e-9 || spent > cost+1e-9 {
+		t.Fatalf("spent %v, the turn cost %v", spent, cost)
 	}
 
 	seen := map[string]bool{}
 	var got []string
+	approvals := 0
 	for _, c := range readConsumed(t, hs.Consumer) {
 		if c.Source == nil {
+			if c.Kind == agent.EventApproval || c.Kind == agent.EventApprovalDone {
+				t.Fatalf("an approval event without a Source: %+v", c)
+			}
 			continue // the host's own events (started, stopped)
+		}
+		if c.Kind == agent.EventApproval && !seen[srcKey(c.Source)] {
+			approvals++
 		}
 		k := srcKey(c.Source)
 		if seen[k] {
@@ -348,6 +426,14 @@ func finish(t *testing.T, hs hostSetup) {
 		}
 		seen[k] = true
 		got = append(got, k)
+	}
+	if hs.Approving && approvals != 1 {
+		t.Fatalf("the approval reached the consumer %d times", approvals)
+	}
+	if hs.Approving {
+		if _, err := os.Stat(filepath.Join(hs.WorkDir, "approved.txt")); err != nil {
+			t.Fatalf("the approved command did not run: %v", err)
+		}
 	}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("consumer saw\n%v\nthe journal has\n%v", got, want)
@@ -399,7 +485,7 @@ func copyRegistry(t *testing.T, from, to string) {
 		if err := json.Unmarshal(b, &rec); err != nil {
 			t.Fatal(err)
 		}
-		rec.Spec.Committed = nil
+		rec.Spec.Committed, rec.Spec.Counted, rec.SpentUSD = nil, nil, 0
 		b, _ = json.Marshal(rec)
 		if err := os.WriteFile(filepath.Join(to, e.Name()), b, 0o600); err != nil {
 			t.Fatal(err)
@@ -459,4 +545,55 @@ func committedOf(t *testing.T, dir string) *agent.Source {
 		return rec.Spec.Committed
 	}
 	return nil
+}
+
+// approvalModel asks for a Bash call that needs the user's permission.
+func approvalModel(r fakeapi.Request) fakeapi.Reply {
+	for _, m := range r.Messages {
+		if len(m.ToolResults) > 0 {
+			return fakeapi.Text("DONE: created")
+		}
+	}
+	return fakeapi.Tool("Bash", map[string]any{"command": "touch approved.txt", "description": "create the file"})
+}
+
+// S5 at the host: the agent asks for a permission and the host crashes
+// with that approval delivered (committed, or stored but not committed).
+// The next host has it pending under its request id; allowing it there runs
+// the tool and finishes the turn, and the consumer saw the approval once.
+func TestKeeper_ApprovalAcrossHostCrash(t *testing.T) {
+	for _, when := range []string{"write", "commit"} {
+		t.Run(when, func(t *testing.T) {
+			t.Parallel()
+			finish(t, keptRunWith(t, 0, agent.EventApproval, when, false, true))
+		})
+	}
+}
+
+// waitSpent waits until a record in dir holds a cost.
+func waitSpent(dir string) {
+	for i := 0; i < 500; i++ {
+		ents, _ := os.ReadDir(dir)
+		for _, e := range ents {
+			b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+			var rec host.Record
+			if json.Unmarshal(b, &rec) == nil && rec.SpentUSD > 0 {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The watcher saved the turn's cost, the host crashed before the consumer
+// committed the turn's end: the next host replays that result and does
+// not count it again.
+func TestKeeper_CostSavedBeforeCommit(t *testing.T) {
+	finish(t, keptRunCost(t))
+}
+
+func keptRunCost(t *testing.T) hostSetup {
+	return keptRunOpt(t, func(hs *hostSetup) {
+		hs.CrashKind, hs.CrashWhen, hs.WaitSaved = agent.EventTurnEnd, "write", true
+	})
 }

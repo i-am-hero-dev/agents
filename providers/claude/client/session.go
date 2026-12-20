@@ -6,10 +6,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/providers/claude/sessions"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -44,18 +49,22 @@ type SessionConfig struct {
 	// Default "agents pid <pid>".
 	Holder string
 
-	// Keeper, when set, runs each process through a keeper in Keeper.Dir
-	// (Keeper.Inner is replaced by Config.Transport), so the agent outlives
-	// this host: Detach leaves it running, and a later Session with the same
-	// Dir takes it over on its first start (Send, Reacquire): it replays the
-	// keeper's journal after Committed and carries on. A process this
-	// Session ran itself is not taken over again: its directory is cleared
-	// before the next start.
+	// Keeper, when set, runs each process through a keeper, so the agent
+	// outlives this host. Keeper.Dir is a base directory: each process gets
+	// its own numbered one under it (1, 2, ...), whose journal stays until
+	// it is retired. Keeper.Inner is replaced by Config.Transport.
+	//
+	// Detach leaves the agent running. The first start (TakeOver, Send,
+	// Reacquire) of a later Session with the same Keeper.Dir delivers what
+	// the journals hold after Committed, oldest first: a running agent is
+	// attached to, the journal of one that ended is read from its file.
 	Keeper *transport.Keeper
-	// Committed returns the last journal seq of keeper keeperID (see
-	// KeeperID, Event.Keeper, Event.Seq) whose event the host handled for
-	// good; a take-over emits only the events after it. Nil: 0, everything.
-	Committed func(keeperID string) int64
+	// Committed is the last event the consumer handled for good: the
+	// KeeperID and journal seq of its line (see Event.Keeper, Event.Seq).
+	// Journals of older keepers are retired (deleted) only at the next start
+	// after the commit moved past them. Nil: events count as handled once
+	// delivered, and a journal is retired once this Session delivered it.
+	Committed func() (keeperID string, seq int64)
 }
 
 // Session is a long-lived conversation that a host keeps open across many
@@ -75,7 +84,7 @@ type Session struct {
 	closed bool
 	idle   *time.Timer
 
-	keptDirOwned bool // under mu: a process of this Session used Keeper.Dir
+	keptTaken bool // under mu: the journals in Keeper.Dir were delivered (take-over done)
 
 	hasTranscript atomic.Bool
 	lastActive    atomic.Int64 // unix nanos of the last event or Send
@@ -213,10 +222,18 @@ func (s *Session) ensure(ctx context.Context) (*Client, error) {
 			}
 			return c, err
 		}
+		dir, err := s.newKeeperDir()
+		if err != nil {
+			if locked {
+				_ = s.lock.Unlock()
+				s.lock = nil
+			}
+			return nil, err
+		}
 		kp := *s.cfg.Keeper
+		kp.Dir = dir
 		kp.Inner = cfg.Transport
 		cfg.Transport = kp
-		s.keptDirOwned = true
 	}
 	resumed := s.hasTranscript.Load()
 	if resumed {
@@ -512,57 +529,187 @@ func (s *Session) idleCheck() {
 	_ = c.Close()
 }
 
-// takeOver attaches to the keeper a earlier host left in Keeper.Dir, on
-// the first start of this Session. It returns the client when the agent
-// still runs; nil when there is nothing to take over (the directory is then
-// empty, ready for a new keeper). An agent that exited while no host was
-// attached has its last events delivered first. Callers hold s.mu.
+// takeOver delivers what the keeper journals in Keeper.Dir hold after
+// Committed, oldest first, once per Session (again after Detach). It
+// returns the client of an agent that still runs; nil when none does. A
+// failure that may pass (a cancelled ctx, a keeper that does not answer)
+// is returned and deletes nothing: the next start tries again. Callers
+// hold s.mu.
 func (s *Session) takeOver(ctx context.Context) (*Client, error) {
-	dir := s.cfg.Keeper.Dir
-	if s.keptDirOwned {
-		return nil, os.RemoveAll(dir) // this Session saw all of it
+	if s.keptTaken {
+		return nil, nil
 	}
-	s.keptDirOwned = true
+	dirs, err := s.retire()
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range dirs {
+		c, running, err := s.recover(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		if running {
+			s.keptTaken = true
+			return c, nil
+		}
+		if s.cfg.Committed == nil {
+			_ = os.RemoveAll(d) // delivered, and nobody commits
+		}
+	}
+	s.keptTaken = true
+	return nil, nil
+}
+
+// recover delivers one keeper directory: attached when its keeper
+// answers, read from the journal file when the keeper is gone.
+func (s *Session) recover(ctx context.Context, dir string) (*Client, bool, error) {
 	id := KeeperID(dir)
 	if id == "" {
-		return nil, os.RemoveAll(dir)
+		return nil, false, nil // never started
 	}
+	var proc transport.Process
 	p, err := transport.Reattach(ctx, dir, 0)
-	if err != nil {
-		// No keeper serves it any more (it crashed, lingered out, or its
-		// journal broke and it ended its agent): start over.
-		return nil, os.RemoveAll(dir)
+	switch {
+	case err == nil:
+		proc = p
+	case ctx.Err() != nil:
+		return nil, false, err
+	case keeperGone(err):
+		j, jerr := transport.OpenJournal(dir)
+		if jerr != nil {
+			return nil, false, jerr
+		}
+		proc = j
+	default:
+		return nil, false, err
 	}
 	cfg := s.cfg.Config
-	cfg.Process = p
+	cfg.Process = proc
 	if s.cfg.Committed != nil {
-		cfg.Committed = s.cfg.Committed(id)
+		if kid, seq := s.cfg.Committed(); kid == id {
+			cfg.Committed = seq
+		}
 	}
-	proc := s.procs + 1
-	cfg.OnEvent = func(e Event) { e.Proc = proc; s.emit(e) }
+	n := s.procs + 1
+	cfg.OnEvent = func(e Event) { e.Proc = n; s.emit(e) }
 	cfg.onRead = s.sawLine
 	cfg.startEvent = &Event{Kind: EventStarted, Resumed: true, Text: "reattached"}
 	c, err := New(ctx, cfg)
 	if err != nil {
-		_ = p.Detach()
-		return nil, err
+		if p != nil {
+			_ = p.Detach()
+		}
+		return nil, false, err
 	}
-	s.procs = proc
+	s.procs = n
 	s.hasTranscript.Store(true) // its conversation exists
-	if p.Snapshot().Running {
+	if p != nil && p.Snapshot().Running {
 		s.cur.Store(c)
-		return c, nil
+		return c, true, nil
 	}
-	// It ended while detached: deliver the rest of its journal, then a new
-	// process resumes the conversation.
-	select {
-	case <-c.Done():
+	select { // ended: deliver the rest of its journal, to the last event
+	case <-c.pumped:
 	case <-ctx.Done():
 		_ = c.Close()
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 	_ = c.Close()
-	return nil, os.RemoveAll(dir)
+	return nil, false, nil
+}
+
+// keeperGone: nothing serves the keeper directory any more (the socket is
+// gone or refuses), or its keeper refuses for good (a broken journal; it
+// ended its agent).
+func keeperGone(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, keeper.ErrBroken)
+}
+
+// keeperDirs lists the numbered keeper directories under base, oldest
+// first.
+func keeperDirs(base string) ([]string, []int, error) {
+	ents, err := os.ReadDir(base)
+	if os.IsNotExist(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var ns []int
+	for _, e := range ents {
+		if n, err := strconv.Atoi(e.Name()); err == nil && e.IsDir() && n > 0 {
+			ns = append(ns, n)
+		}
+	}
+	sort.Ints(ns)
+	dirs := make([]string, len(ns))
+	for i, n := range ns {
+		dirs[i] = filepath.Join(base, strconv.Itoa(n))
+	}
+	return dirs, ns, nil
+}
+
+// retire deletes the journals the consumer is done with: every keeper
+// directory older than the one Committed names (events go in order, so it
+// handled them all), and directories where no keeper ever started. It
+// returns the rest, oldest first.
+func (s *Session) retire() ([]string, error) {
+	dirs, _, err := keeperDirs(s.cfg.Keeper.Dir)
+	if err != nil {
+		return nil, err
+	}
+	from := 0
+	if s.cfg.Committed != nil {
+		if kid, _ := s.cfg.Committed(); kid != "" {
+			for i, d := range dirs {
+				if KeeperID(d) == kid {
+					from = i
+				}
+			}
+		}
+	}
+	var rest []string
+	for i, d := range dirs {
+		if i < from || KeeperID(d) == "" && i < len(dirs)-1 {
+			if err := os.RemoveAll(d); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		rest = append(rest, d)
+	}
+	return rest, nil
+}
+
+// newKeeperDir retires what it can and names the directory for a new
+// keeper: one past the newest. Without Committed, the journals this Session
+// already delivered go.
+func (s *Session) newKeeperDir() (string, error) {
+	base := s.cfg.Keeper.Dir
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", err
+	}
+	if s.cfg.Committed == nil {
+		dirs, _, err := keeperDirs(base)
+		if err != nil {
+			return "", err
+		}
+		for _, d := range dirs {
+			if err := os.RemoveAll(d); err != nil {
+				return "", err
+			}
+		}
+	} else if _, err := s.retire(); err != nil {
+		return "", err
+	}
+	_, ns, err := keeperDirs(base)
+	if err != nil {
+		return "", err
+	}
+	next := 1
+	if len(ns) > 0 {
+		next = ns[len(ns)-1] + 1
+	}
+	return filepath.Join(base, strconv.Itoa(next)), nil
 }
 
 // Detach leaves a kept process (SessionConfig.Keeper) running and lets go
@@ -581,7 +728,7 @@ func (s *Session) Detach(ctx context.Context) error {
 		err = uerr
 	}
 	s.lock = nil
-	s.keptDirOwned = false // the next start takes it over again
+	s.keptTaken = false // the next start takes it over again
 	return err
 }
 
@@ -598,7 +745,7 @@ func (s *Session) TakeOver(ctx context.Context) (bool, error) {
 	if c := s.cur.Load(); c != nil && !isDone(c) {
 		return true, nil
 	}
-	if s.cfg.Keeper == nil || s.keptDirOwned {
+	if s.cfg.Keeper == nil || s.keptTaken {
 		return false, nil
 	}
 	locked := false

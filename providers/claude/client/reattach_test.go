@@ -590,3 +590,30 @@ func TestReattachWaitsForEarlierOutcome(t *testing.T) {
 		t.Fatal("the earlier turn is still busy")
 	}
 }
+
+// A request still pending at attach whose announcement was committed is
+// announced again (its own Seq) before New returns, so a host registers it
+// before its callback runs.
+func TestReattachCommittedPendingAnnouncedAgain(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 2, Pending: []keeper.Pending{{RequestID: "A", Seq: 1}}},
+		[]transport.Line{out(1, askA), out(2, `{"type":"system","subtype":"status"}`)})
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f, Committed: 2,
+		OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() },
+		CanUseTool: func(ctx context.Context, _ string, _ json.RawMessage, _ PermissionContext) (PermissionResult, error) {
+			<-ctx.Done()
+			return PermissionResult{}, ctx.Err()
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evs) != 1 || evs[0].Kind != EventPermission || evs[0].Seq != 1 || evs[0].Permission.RequestID != "A" {
+		t.Fatalf("events at New: %+v", evs)
+	}
+}

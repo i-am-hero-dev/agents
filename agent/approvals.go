@@ -12,6 +12,7 @@ type Approvals struct {
 	mu      sync.Mutex
 	pending map[string]*waiting
 	order   []string
+	early   map[string]*waiting // Open'ed, answered before anyone waited
 }
 
 type waiting struct {
@@ -19,6 +20,51 @@ type waiting struct {
 	ctx      context.Context // Answer refuses once it is done
 	ch       chan Decision   // buffered 1: Answer never blocks
 	answered bool            // under Approvals.mu: Answer sent on ch
+	waited   bool            // under Approvals.mu: a Wait holds it (false: only Open'ed)
+}
+
+// Open registers a before anyone waits on it, for a provider whose
+// approval event comes from a durable record (a keeper's journal) ahead of
+// its permission callback: Answer finds it at once, and the callback's
+// Wait (with a nil opened) takes it over, an earlier answer included. An
+// id that is already registered is left alone.
+func (p *Approvals) Open(a Approval) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending == nil {
+		p.pending = map[string]*waiting{}
+	}
+	if _, ok := p.pending[a.ID]; ok {
+		return
+	}
+	if _, ok := p.early[a.ID]; ok {
+		return
+	}
+	p.pending[a.ID] = &waiting{a: a, ctx: context.Background(), ch: make(chan Decision, 1)}
+	p.order = append(p.order, a.ID)
+}
+
+// Drop forgets an Open'ed approval nobody waits on (the request was settled
+// elsewhere, or the agent is gone).
+func (p *Approvals) Drop(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if w := p.pending[id]; w != nil && !w.waited {
+		p.removeLocked(id)
+	}
+	delete(p.early, id)
+}
+
+// DropOpened forgets every Open'ed approval nobody waits on.
+func (p *Approvals) DropOpened() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, id := range append([]string(nil), p.order...) {
+		if !p.pending[id].waited {
+			p.removeLocked(id)
+		}
+	}
+	p.early = nil
 }
 
 // Wait registers a, calls opened (if set) once Answer can find it, and
@@ -30,15 +76,25 @@ type waiting struct {
 // first wins, and Answer reports which (ErrUnknownApproval after ctx
 // ended). An id that is already pending is replaced.
 func (p *Approvals) Wait(ctx context.Context, a Approval, opened func()) (Decision, error) {
-	w := &waiting{a: a, ctx: ctx, ch: make(chan Decision, 1)}
+	w := &waiting{a: a, ctx: ctx, ch: make(chan Decision, 1), waited: true}
 	p.mu.Lock()
+	if e := p.early[a.ID]; e != nil { // Open'ed and answered already
+		delete(p.early, a.ID)
+		p.mu.Unlock()
+		return <-e.ch, nil
+	}
 	if p.pending == nil {
 		p.pending = map[string]*waiting{}
 	}
-	if _, dup := p.pending[a.ID]; !dup {
-		p.order = append(p.order, a.ID)
+	if o := p.pending[a.ID]; o != nil && !o.waited {
+		o.ctx, o.waited = ctx, true // take over the Open'ed one
+		w = o
+	} else {
+		if o == nil {
+			p.order = append(p.order, a.ID)
+		}
+		p.pending[a.ID] = w
 	}
-	p.pending[a.ID] = w
 	p.mu.Unlock()
 	defer p.remove(a.ID, w)
 	if opened != nil {
@@ -76,6 +132,12 @@ func (p *Approvals) Answer(id string, d Decision) error {
 	p.removeLocked(id)
 	w.answered = true
 	w.ch <- d
+	if !w.waited { // Open'ed: its Wait comes later and takes the answer
+		if p.early == nil {
+			p.early = map[string]*waiting{}
+		}
+		p.early[id] = w
+	}
 	return nil
 }
 

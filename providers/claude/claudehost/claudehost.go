@@ -34,6 +34,11 @@ type Config struct {
 	// agents with --resume. AllowNoResume opens it anyway: every restart
 	// then starts the conversation over.
 	AllowNoResume bool
+	// Counted is, per keeper (KeeperID), the journal seq of the last turn
+	// result whose cost an earlier host already counted (agent.Spec.Counted,
+	// from SpentMark): a replayed result up to it is not counted again.
+	Counted map[string]int64
+
 	// With LockDir empty the session is locked next to its transcript
 	// (Capabilities.TranscriptDir), when that is on this machine. NoLock
 	// turns that off.
@@ -63,7 +68,8 @@ type Session struct {
 	procs map[int]*proc
 
 	spentMu sync.Mutex
-	spent   float64 // sum of turn costs
+	spent   float64          // sum of turn costs
+	counted map[string]int64 // per keeper: seq of the last result counted (from Config.Counted, then this host)
 }
 
 var _ agent.Session = (*Session)(nil)
@@ -92,7 +98,11 @@ func Open(cfg Config) (*Session, error) {
 	if sc.ApprovalTimeout == 0 {
 		sc.ApprovalTimeout = client.NoTimeout
 	}
-	s := &Session{log: agent.NewEventLog(cfg.LogEvents, cfg.LogBytes), onEvent: sc.OnEvent, resume: caps.Resume, kept: sc.Keeper != nil, transport: fmt.Sprintf("%T", sc.Transport)}
+	counted := map[string]int64{}
+	for k, v := range cfg.Counted {
+		counted[k] = v
+	}
+	s := &Session{counted: counted, log: agent.NewEventLog(cfg.LogEvents, cfg.LogBytes), onEvent: sc.OnEvent, resume: caps.Resume, kept: sc.Keeper != nil, transport: fmt.Sprintf("%T", sc.Transport)}
 	sc.CanUseTool = s.canUseTool
 	sc.OnEvent = s.emit
 	cs, err := client.OpenSession(sc)
@@ -289,9 +299,13 @@ func (s *Session) State() agent.State {
 // request returns an error, which the client turns into a deny.
 func (s *Session) canUseTool(ctx context.Context, tool string, input json.RawMessage, pc client.PermissionContext) (client.PermissionResult, error) {
 	a := agent.Approval{ID: pc.RequestID, Tool: tool, AgentID: pc.AgentID, Description: pc.Description, Input: input}
-	d, err := s.approvals.Wait(ctx, a, func() {
-		s.log.Append(agent.Event{Kind: agent.EventApproval, Approval: &a})
-	})
+	opened := func() { s.log.Append(agent.Event{Kind: agent.EventApproval, Approval: &a}) }
+	if s.kept {
+		// The approval event comes from the journal (emit), with its
+		// Source, and was registered there first; this only waits.
+		opened = nil
+	}
+	d, err := s.approvals.Wait(ctx, a, opened)
 	switch {
 	case err != nil:
 		return client.PermissionResult{}, err
@@ -319,6 +333,21 @@ func (s *Session) emit(e client.Event) {
 			p.model = m.Model
 		}
 	}
+	if s.kept {
+		switch e.Kind {
+		case client.EventPermission:
+			// Registered before it is published: Approve works as soon
+			// as a consumer sees it.
+			pe := e.Permission
+			a := agent.Approval{ID: pe.RequestID, Tool: pe.ToolName, AgentID: pe.AgentID, Description: pe.Description, Input: pe.Input}
+			s.approvals.Open(a)
+			s.log.Append(agent.Event{Time: e.Time, Kind: agent.EventApproval, Approval: &a, Source: &agent.Source{Keeper: e.Keeper, Seq: e.Seq}})
+		case client.EventPermissionDone:
+			s.approvals.Drop(e.Permission.RequestID)
+		case client.EventExited:
+			s.approvals.DropOpened() // nobody is left to ask
+		}
+	}
 	for i, he := range Convert(e) {
 		if e.Seq > 0 {
 			he.Source = &agent.Source{Keeper: e.Keeper, Seq: e.Seq, Part: i}
@@ -331,7 +360,12 @@ func (s *Session) emit(e client.Event) {
 			he.Turn.CostUSD = max(total-p.cost, 0)
 			p.cost = total
 			s.spentMu.Lock()
-			s.spent += he.Turn.CostUSD
+			if e.Seq == 0 || e.Seq > s.counted[e.Keeper] {
+				s.spent += he.Turn.CostUSD
+				if e.Seq > 0 {
+					s.counted[e.Keeper] = e.Seq
+				}
+			}
 			s.spentMu.Unlock()
 		}
 		s.log.Append(he)
@@ -510,11 +544,24 @@ func (s *Session) Detach(ctx context.Context) error { return s.cs.Detach(ctx) }
 // (agent.Spec.Committed): the line before it, since only some of the events
 // made from the committed line may have been handled; the consumer drops
 // the repeated ones by Source.
-func CommittedFrom(src *agent.Source) func(keeperID string) int64 {
-	return func(keeperID string) int64 {
-		if src == nil || src.Keeper != keeperID {
-			return 0
+func CommittedFrom(src *agent.Source) func() (keeperID string, seq int64) {
+	return func() (string, int64) {
+		if src == nil {
+			return "", 0
 		}
-		return src.Seq - 1
+		return src.Keeper, src.Seq - 1
 	}
+}
+
+// SpentMark is SpentUSD together with, per keeper, the seq of the last
+// result it counts, read at once: a host saves both (agent.Spec.Counted) so
+// a replayed result is never counted twice.
+func (s *Session) SpentMark() (float64, map[string]int64) {
+	s.spentMu.Lock()
+	defer s.spentMu.Unlock()
+	m := make(map[string]int64, len(s.counted))
+	for k, v := range s.counted {
+		m[k] = v
+	}
+	return s.spent, m
 }

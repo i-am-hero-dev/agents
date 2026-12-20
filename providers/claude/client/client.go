@@ -409,6 +409,9 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 				_ = c.Detach()
 				return nil, fmt.Errorf("client: reading the kept process's journal: %w", c.catchErr)
 			}
+			// The events of the journal at attach (pending approvals
+			// among them) reach OnEvent before New returns.
+			c.flush()
 		case <-ctx.Done():
 			_ = c.Detach()
 			return nil, fmt.Errorf("client: reading the kept process's journal: %w", ctx.Err())
@@ -612,6 +615,7 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 	type held struct {
 		id   string
 		line []byte
+		seq  int64
 	}
 	var hold []held
 	caught, dispatch := false, false
@@ -629,6 +633,12 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 			case st.answering(h.id):
 				rest = append(rest, h)
 			default:
+				if pe, ok := st.perms[h.id]; ok && h.seq <= c.cfg.Committed {
+					// Still pending, its announcement committed: announced
+					// again (same Seq) so this host knows it before its
+					// callback runs. A consumer drops the repeat by seq.
+					st.out(Event{Kind: EventPermission, Permission: &pe, Seq: h.seq})
+				}
 				c.startControlAt(h.line, 0, false)
 			}
 		}
@@ -672,7 +682,7 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 			case !replayed:
 				c.startControlAt(l.Text, l.Seq, false)
 			case pending[req.RequestID]:
-				hold = append(hold, held{req.RequestID, l.Text})
+				hold = append(hold, held{req.RequestID, l.Text, l.Seq})
 			}
 		case "control_cancel_request":
 			c.settle(st, p.RequestID, PermissionEvent{Outcome: "cancelled"}, l.Seq, emit)
@@ -949,6 +959,16 @@ func (c *Client) ended() {
 	close(c.done)
 }
 
+// flush waits until OnEvent got every event enqueued before it.
+func (c *Client) flush() {
+	ch := make(chan struct{})
+	c.enqueue(Event{Kind: eventBarrier, barrier: ch})
+	select {
+	case <-ch:
+	case <-c.pumped:
+	}
+}
+
 func (c *Client) enqueue(ev Event) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
@@ -961,7 +981,7 @@ func (c *Client) enqueue(ev Event) {
 		c.qmu.Unlock()
 		return
 	}
-	if c.kept && !c.priorSent && ev.Kind != EventStarted {
+	if c.kept && !c.priorSent && ev.Kind != EventStarted && ev.Kind != eventBarrier {
 		ev.PriorCost, c.priorSent = c.priorCost, true
 	}
 	c.q = append(c.q, ev)
@@ -1081,6 +1101,10 @@ func (c *Client) pump() {
 		c.q[0] = Event{}
 		c.q = c.q[1:]
 		c.qmu.Unlock()
+		if ev.Kind == eventBarrier {
+			close(ev.barrier)
+			continue
+		}
 		if c.cfg.OnEvent != nil {
 			c.cfg.OnEvent(ev)
 		}

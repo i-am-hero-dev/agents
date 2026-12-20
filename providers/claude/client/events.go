@@ -41,6 +41,9 @@ const (
 	EventExited EventKind = "exited"
 )
 
+// eventBarrier is internal (Client.flush); OnEvent never sees it.
+const eventBarrier EventKind = "\x00barrier"
+
 // Event is one entry of a session's event stream (Config.OnEvent): every line
 // the CLI writes, plus what the SDK itself did, in the order it happened, for
 // the whole life of the process, between turns too.
@@ -80,9 +83,10 @@ type Event struct {
 	// next turn's cost from it, not from 0.
 	PriorCost float64
 
-	epoch   int64 // EventStream: results read before this line (see Client.results)
-	taken   int64 // EventStream: echoes read before this line
-	echoing bool  // EventStream: the CLI had echoed a message before this line
+	barrier chan struct{} // eventBarrier: closed when the pump reaches it
+	epoch   int64         // EventStream: results read before this line (see Client.results)
+	taken   int64         // EventStream: echoes read before this line
+	echoing bool          // EventStream: the CLI had echoed a message before this line
 }
 
 func (c *Client) emitPermission(kind EventKind, pe PermissionEvent, seq int64) {

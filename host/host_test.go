@@ -860,3 +860,39 @@ func TestHostKeepsSessionsWithTasks(t *testing.T) {
 	waitState(t, a, agent.StateIdle)
 	a.FinishTask("gone", "") // unknown: nothing happens
 }
+
+// A Commit whose registry write fails is not taken as done: a retry writes
+// it, and a reload finds it.
+func TestCommitRetryAfterFailedSave(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "reg")
+	reg, err := host.OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(spec host.Spec) (agent.Session, error) { return hosttest.New(spec.ID), nil }
+	h, err := host.New(host.Config{Open: open, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, err := h.Create(host.Spec{ID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := s.Log().Append(agent.Event{Kind: agent.EventText, Text: "x", Source: &agent.Source{Keeper: "k1", Seq: 7}})
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Commit("c", ev.Seq); err == nil {
+		os.Chmod(dir, 0o700)
+		t.Skip("the registry dir is writable anyway (root?)")
+	}
+	os.Chmod(dir, 0o700)
+	if err := h.Commit("c", ev.Seq); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ := reg.Load()
+	if len(recs) != 1 || recs[0].Spec.Committed == nil || recs[0].Spec.Committed.Seq != 7 {
+		t.Fatalf("records %+v", recs)
+	}
+}
