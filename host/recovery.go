@@ -81,10 +81,10 @@ func (e *entry) track(ev Event) (save, lost bool) {
 	switch ev.Kind {
 	case EventAccepted:
 		if !ev.Steer {
-			if e.recovering && ev.Text == e.recoveringMsg {
-				e.recovering = false // the self-check message: the same turn
+			if r.SelfCheck != "" && ev.Text == r.SelfCheck {
+				r.SelfCheck = "" // the self-check message: the same turn
 			} else {
-				e.recovering = false // a person's message: a turn of its own
+				r.SelfCheck = "" // a person's message: a turn of its own
 				r.Turn++
 				r.Attempts = 0
 			}
@@ -203,7 +203,7 @@ func (e *entry) recovery() agent.Recovery {
 func (h *Host) recover(e *entry, why string) {
 	e.mu.Lock()
 	r := &e.rec
-	if !r.Active || r.Intervention != "" || r.Failed != "" || e.recovering {
+	if !r.Active || r.Intervention != "" || r.Failed != "" || r.SelfCheck != "" {
 		e.mu.Unlock() // already decided (an exit and a take-over both report it)
 		return
 	}
@@ -223,9 +223,8 @@ func (h *Host) recover(e *entry, why string) {
 		kind = agent.EventIntervention
 	default:
 		r.Attempts++
-		e.recovering = true
 		msg = h.recoveryMessage(r.Clone())
-		e.recoveringMsg = msg
+		r.SelfCheck = msg
 		kind = agent.EventRecovered
 	}
 	text := r.Intervention + r.Failed
@@ -239,7 +238,7 @@ func (h *Host) recover(e *entry, why string) {
 			// Not saved: a resume could not be counted across a restart.
 			text = fmt.Sprintf("could not save the recovery decision: %v", err)
 			e.mu.Lock()
-			e.recovering = false
+			e.rec.SelfCheck = ""
 			e.rec.Failed = text
 			e.mu.Unlock()
 			e.s.Log().Append(Event{Kind: agent.EventIntervention, Text: text})
@@ -262,7 +261,7 @@ func (h *Host) recover(e *entry, why string) {
 		// decision on disk stays, the next host recovers the turn.
 		postponed := errors.Is(err, ErrShutdown) || errors.Is(err, ErrTooManyLive) || ctx.Err() != nil
 		e.mu.Lock()
-		e.recovering = false
+		e.rec.SelfCheck = ""
 		if !postponed {
 			e.rec.Failed = fmt.Sprintf("resume failed: %v", err)
 		}
@@ -296,14 +295,12 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	prev := *r
 	r.Intervention, r.Failed = "", ""
 	r.Attempts = 1
-	e.recovering = true
 	msg := h.recoveryMessage(r.Clone())
-	e.recoveringMsg = msg
+	r.SelfCheck = msg
 	e.mu.Unlock()
 	rollback := func() {
 		e.mu.Lock()
-		e.recovering = false
-		e.rec.Intervention, e.rec.Failed, e.rec.Attempts = prev.Intervention, prev.Failed, prev.Attempts
+		e.rec.Intervention, e.rec.Failed, e.rec.Attempts, e.rec.SelfCheck = prev.Intervention, prev.Failed, prev.Attempts, prev.SelfCheck
 		e.mu.Unlock()
 	}
 	if err := h.save(e); err != nil {

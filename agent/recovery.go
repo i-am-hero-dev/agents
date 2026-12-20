@@ -44,6 +44,11 @@ type Recovery struct {
 	InFlight *ToolCall `json:"in_flight,omitempty"`
 	// Attempts is how many times this turn was recovered.
 	Attempts int `json:"attempts,omitempty"`
+	// SelfCheck is the self-check message sent for the latest attempt and
+	// not yet seen accepted: its acceptance continues the turn (Attempts
+	// stays); any other accepted message starts a turn of its own. Saved
+	// with the Attempts it belongs to, so a restart treats it the same way.
+	SelfCheck string `json:"self_check,omitempty"`
 	// Intervention is the reason the turn waits for a person; Failed the
 	// reason it was given up. At most one is set.
 	Intervention string `json:"intervention,omitempty"`
@@ -84,5 +89,5 @@ func (r Recovery) Clone() Recovery {
 // IsZero reports whether r holds nothing (a session that never ran a turn).
 func (r Recovery) IsZero() bool {
 	return r.Turn == 0 && !r.Active && !r.UserStop && len(r.Blockers) == 0 && r.InFlight == nil &&
-		r.Attempts == 0 && r.Intervention == "" && r.Failed == ""
+		r.Attempts == 0 && r.SelfCheck == "" && r.Intervention == "" && r.Failed == ""
 }

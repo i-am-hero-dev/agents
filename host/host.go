@@ -171,6 +171,15 @@ type entry struct {
 	committedSaved bool
 	stopWatch      func() // ends the watcher (see watch)
 
+	// The host log seq the watcher has fully handled (observe returned),
+	// under appliedMu; appliedCh is closed and replaced on every change.
+	// watching is false before the watcher runs and after it ended: then
+	// nothing is waited for.
+	appliedMu sync.Mutex
+	applied   int64
+	watching  bool
+	appliedCh chan struct{}
+
 	// opMu is held while an operation that may start the agent or a turn
 	// runs (start, change); eviction only stops a session whose opMu it
 	// can take, so it never stops one a Send is starting a turn in.
@@ -187,18 +196,16 @@ type entry struct {
 	// never held while calling the Session, which may be appending.
 	seqMu sync.Mutex
 
-	// Under mu: the current turn's recovery state (saved in the record),
-	// recovering (a self-check message is on its way: its acceptance
+	// Under mu: the current turn's recovery state (saved in the record;
+	// rec.SelfCheck is the self-check message on its way, whose acceptance
 	// continues the turn), stopping (the agent is stopped on purpose),
 	// lastProgress and stalled (see stallLoop).
-	rec           agent.Recovery
-	recovering    bool
-	recoveringMsg string // the self-check text recovering waits to see accepted
-	stopping      bool
-	hostStop      bool   // the stop is Host.Shutdown's (the turn is still recovered)
-	keeper        string // the keeper of the last event with a Source
-	lastProgress  time.Time
-	stalled       bool
+	rec          agent.Recovery
+	stopping     bool
+	hostStop     bool   // the stop is Host.Shutdown's (the turn is still recovered)
+	keeper       string // the keeper of the last event with a Source
+	lastProgress time.Time
+	stalled      bool
 }
 
 // seqBlock is how many event seqs one registry write reserves.
@@ -254,6 +261,10 @@ func New(cfg Config) (*Host, error) {
 			if rec.Recovery != nil {
 				e.rec = rec.Recovery.Clone()
 			}
+			loaded := e.rec.Clone()
+			if !kept {
+				e.rec.SelfCheck = "" // its process went with the old host
+			}
 			if len(rec.Pending) > 0 && len(e.rec.Blockers) == 0 {
 				// An approval was open when the host stopped (saved before
 				// the watcher saw it, or kept by Shutdown, which ends the
@@ -272,8 +283,23 @@ func New(cfg Config) (*Host, error) {
 					took, err := k.TakeOver(context.Background())
 					if err != nil {
 						h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: %w", rec.Spec.ID, err))
-					} else if !took {
-						goneKept = append(goneKept, e) // no keeper runs: the turn is lost
+					} else {
+						// The journal tail is in the log; decide only once
+						// the watcher has applied all of it.
+						wctx, cancel := context.WithTimeout(context.Background(), CommitWait)
+						werr := e.waitApplied(wctx, s.Log().Last())
+						cancel()
+						if werr != nil {
+							h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: the journal was not applied: %w", rec.Spec.ID, werr))
+						}
+						if !took {
+							goneKept = append(goneKept, e) // no keeper runs: the turn is lost
+							e.mu.Lock()
+							if e.rec.SelfCheck == loaded.SelfCheck && e.rec.Attempts == loaded.Attempts {
+								e.rec.SelfCheck = "" // nobody decided since the record: it never arrived
+							}
+							e.mu.Unlock()
+						}
 					}
 					e.mu.Lock()
 					e.progress()
@@ -402,7 +428,23 @@ func (h *Host) saveWith(e *entry, pending []Approval) error {
 // (Capabilities.Keep) it saves that event's Source in the Spec, so after a
 // host restart the agent, taken over, emits only the events after it; a
 // consumer drops repeats by Source. Events without a Source change nothing.
+//
+// Commit waits (up to CommitWait) until the host's watcher has handled the
+// event, so the saved record holds the cursor and the recovery state it
+// implies together; CommitContext bounds the wait by a context instead.
 func (h *Host) Commit(id string, seq int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), CommitWait)
+	defer cancel()
+	return h.CommitContext(ctx, id, seq)
+}
+
+// CommitWait is how long Commit waits for the watcher to handle the event.
+const CommitWait = 10 * time.Second
+
+// CommitContext is Commit with the wait for the watcher bounded by ctx; on
+// ctx's end nothing is saved and its error is returned. It never waits for
+// a watcher that is not running (after Shutdown or Remove it just saves).
+func (h *Host) CommitContext(ctx context.Context, id string, seq int64) error {
 	e, err := h.entry(id)
 	if err != nil {
 		return err
@@ -417,6 +459,11 @@ func (h *Host) Commit(id string, seq int64) error {
 	src := evs[0].Source
 	if src == nil {
 		return nil
+	}
+	// The cursor must not outrun the recovery state: the record carries
+	// both, so the watcher applies the event first.
+	if err := e.waitApplied(ctx, seq); err != nil {
+		return fmt.Errorf("host: %s: commit %d: the watcher has not handled it: %w", id, seq, err)
 	}
 	// One commit at a time; the watermark moves only once it is saved, so
 	// a retry after a failed write writes again.
@@ -449,6 +496,54 @@ func (h *Host) Commit(id string, seq int64) error {
 	return nil
 }
 
+// markApplied records that the watcher handled the log through seq.
+func (e *entry) markApplied(seq int64) {
+	e.appliedMu.Lock()
+	if seq > e.applied {
+		e.applied = seq
+	}
+	e.notifyApplied()
+	e.appliedMu.Unlock()
+}
+
+// setWatching sets whether a watcher runs (a stopped one waits for nobody).
+func (e *entry) setWatching(on bool) {
+	e.appliedMu.Lock()
+	e.watching = on
+	e.notifyApplied()
+	e.appliedMu.Unlock()
+}
+
+// notifyApplied wakes the waiters; callers hold appliedMu.
+func (e *entry) notifyApplied() {
+	if e.appliedCh != nil {
+		close(e.appliedCh)
+	}
+	e.appliedCh = make(chan struct{})
+}
+
+// waitApplied blocks until the watcher handled the log through seq, the
+// watcher is not running (nothing will move), or ctx ends (its error).
+func (e *entry) waitApplied(ctx context.Context, seq int64) error {
+	for {
+		e.appliedMu.Lock()
+		if !e.watching || e.applied >= seq {
+			e.appliedMu.Unlock()
+			return nil
+		}
+		if e.appliedCh == nil {
+			e.appliedCh = make(chan struct{})
+		}
+		ch := e.appliedCh
+		e.appliedMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // watch follows e's events for the session's life: it saves the record
 // when the agent takes a message, an approval opens or settles, a turn ends
 // or the agent exits, so the registry is current even if the host crashes,
@@ -479,8 +574,13 @@ func (h *Host) watch(e *entry) {
 	done := make(chan struct{})
 	e.stopWatch = func() { cancel(); <-done }
 	cursor := e.s.Log().Tail() // now, so no event after this call is missed
+	e.appliedMu.Lock()
+	e.applied = cursor
+	e.appliedMu.Unlock()
+	e.setWatching(true)
 	go func() {
 		defer close(done)
+		defer e.setWatching(false)
 		for ctx.Err() == nil {
 			ch, err := e.s.Log().Follow(ctx, cursor)
 			if testWatchGap != nil && testWatchGap() {
@@ -496,6 +596,7 @@ func (h *Host) watch(e *entry) {
 				}
 				h.account(e)
 				h.saved(e)
+				e.markApplied(cursor)
 				continue
 			case err != nil:
 				return // the log is closed
@@ -503,6 +604,7 @@ func (h *Host) watch(e *entry) {
 			for ev := range ch {
 				cursor = ev.Seq
 				h.observe(e, ev)
+				e.markApplied(ev.Seq)
 			}
 			// The channel ends on ctx, on a closed log, or when this watcher
 			// fell behind; the next Follow tells which.
@@ -511,6 +613,7 @@ func (h *Host) watch(e *entry) {
 		if evs, err := e.s.Log().Since(cursor); err == nil {
 			for _, ev := range evs {
 				h.observe(e, ev)
+				e.markApplied(ev.Seq)
 			}
 		}
 	}()
@@ -524,10 +627,15 @@ var (
 	testWatchGap       func() bool
 	testAfterGapCursor func(Session)
 	testObserved       func(Event)
+	// testBeforeObserve runs before the watcher acts on an event (it may block).
+	testBeforeObserve func(Event)
 )
 
 // observe acts on one event of e for the watcher.
 func (h *Host) observe(e *entry, ev Event) {
+	if testBeforeObserve != nil {
+		testBeforeObserve(ev)
+	}
 	if testObserved != nil {
 		testObserved(ev)
 	}
