@@ -151,5 +151,5 @@ func (c *Client) SendParts(ctx context.Context, parts []Part) error {
 	if err != nil {
 		return err
 	}
-	return c.sendContent(ctx, bs, summary, nil)
+	return c.sendContent(ctx, bs, summary, nil, "")
 }

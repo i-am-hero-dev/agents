@@ -552,3 +552,37 @@ func TestDoneBeforeExit(t *testing.T) {
 		t.Fatalf("ins %d dones %d", ins, dones)
 	}
 }
+
+func TestLookupPending(t *testing.T) {
+	dir, _ := start(t, func(cfg *Config) {
+		cfg.Args = []string{"sh", "-c", "exec sleep 20"}
+		cfg.Env = nil
+	})
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if seq, err := c.Lookup(ctx, "x"); seq != 0 || err != nil {
+		t.Fatalf("unseen: %d %v", seq, err)
+	}
+	go c.Write(ctx, "x", strings.Repeat("x", 512*1024))
+	record, err := c.Next(ctx)
+	if err != nil || record.Kind != KindIn {
+		t.Fatalf("input: %v", err)
+	}
+	seq, err := c.Lookup(ctx, "x")
+	if seq != record.Seq || !errors.Is(err, ErrPending) {
+		t.Fatalf("pending: %d %v", seq, err)
+	}
+}
+
+func TestLookupOldKeeper(t *testing.T) {
+	dir := fakeKeeper(t, func(_ net.Conn, enc *json.Encoder) {
+		_ = enc.Encode(message{T: "err", ID: "lookup-1", Code: CodeBadRequest})
+	})
+	c := attach(t, dir, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := c.Lookup(ctx, "x"); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("old keeper: %v", err)
+	}
+}

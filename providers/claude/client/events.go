@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/i-am-hero-dev/agents/internal/commandid"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 )
@@ -117,12 +116,12 @@ func (c *Client) Send(ctx context.Context, prompt string) error {
 // before it is written, so a Query knows which echo is its own before the
 // CLI can echo it.
 func (c *Client) send(ctx context.Context, prompt string, numbered func(seq int64)) error {
-	return c.sendContent(ctx, prompt, prompt, numbered)
+	return c.sendContent(ctx, prompt, prompt, numbered, "")
 }
 
 // sendContent writes one user message whose content is a string or content
 // blocks; summary is EventSent.Text.
-func (c *Client) sendContent(ctx context.Context, content any, summary string, numbered func(seq int64)) error {
+func (c *Client) sendContent(ctx context.Context, content any, summary string, numbered func(seq int64), id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -131,16 +130,6 @@ func (c *Client) sendContent(ctx context.Context, content any, summary string, n
 	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-
-	// A duplicate has no new journal event. Return before reserving a
-	// message number or changing the busy state.
-	id := commandid.From(ctx)
-	if w, ok := c.stdin.(commandWriter); ok && id != "" {
-		seq, err := w.LookupCommand(ctx, id)
-		if err != nil || seq != 0 {
-			return err
-		}
-	}
 
 	c.turnMu.Lock()
 	steer := c.busy.Load()

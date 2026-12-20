@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/i-am-hero-dev/agents/internal/commandid"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/providers/claude/sessions"
@@ -88,6 +87,7 @@ type Session struct {
 	closed bool
 	idle   *time.Timer
 
+	commandMu sync.Mutex
 	keptTaken bool // under mu: the journals in Keeper.Dir were delivered (take-over done)
 	// delivered: per keeper, the last journal seq this Session emitted
 	// (written by emit, read by recover).
@@ -296,8 +296,7 @@ func (s *Session) sendWith(ctx context.Context, send func(*Client) error) error 
 		return err
 	}
 	if err := send(c); err != nil {
-		// A replacement keeper has no record of the first attempt.
-		if commandid.From(ctx) != "" || !isDone(c) {
+		if !isDone(c) {
 			return err
 		}
 		// The process died between the check and the write: once more.

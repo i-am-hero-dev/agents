@@ -966,3 +966,20 @@ func TestCommitOlderSourceSameKeeper(t *testing.T) {
 		t.Fatalf("committed %+v", c)
 	}
 }
+
+func TestCommandsRequireCapability(t *testing.T) {
+	h, _ := fakeHost(t, host.Config{})
+	s, err := h.Create(host.Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	_, send := h.SendCommand(ctx, s.ID(), host.Command{ID: "x", Text: "hello"})
+	_, interrupt := h.InterruptCommand(ctx, s.ID(), "i")
+	_, lookup := h.CommandOutcome(ctx, s.ID(), "x")
+	for _, err := range []error{send, interrupt, lookup} {
+		if !errors.Is(err, agent.ErrUnsupported) {
+			t.Fatalf("unsupported: %v", err)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,9 +54,11 @@ type hostSetup struct {
 	CrashWhen string `json:"crash_when"`
 	// CrashKind, when set, crashes at the first event of that kind instead
 	// of at event number CrashAt.
-	CrashKind agent.EventKind `json:"crash_kind,omitempty"`
-	CommandID string          `json:"command_id,omitempty"`
-	Prompt    string          `json:"prompt"`
+	CrashKind   agent.EventKind `json:"crash_kind,omitempty"`
+	BeforeAck   bool            `json:"before_ack,omitempty"`
+	InterruptID string          `json:"interrupt_id,omitempty"`
+	CommandID   string          `json:"command_id,omitempty"`
+	Prompt      string          `json:"prompt"`
 	// Mode is the permission mode (default bypassPermissions).
 	Mode string `json:"mode,omitempty"`
 	// Approving: the model asks for a Bash call that the host must allow.
@@ -179,11 +182,38 @@ func childHost() int {
 		return 2
 	}
 	info := struct{ ID string }{s.ID()}
-	if err := h.Send(host.WithCommandID(ctx, hs.CommandID), info.ID, hs.Prompt); err != nil {
+	if hs.CommandID != "" && !hs.BeforeAck {
+		_, err = h.SendCommand(ctx, info.ID, host.Command{ID: hs.CommandID, Text: hs.Prompt})
+	} else {
+		err = h.Send(ctx, info.ID, hs.Prompt)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	crash := func(n int, kind agent.EventKind, when string) {
+		if kind == agent.EventToolUse && when == "commit" {
+			if hs.BeforeAck {
+				// The write exceeds the pipe capacity. While the agent is stopped
+				// the keeper can journal it but cannot acknowledge it.
+				in, err := keeper.ReadInfo(filepath.Join(hs.KeeperDir, "1"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Kill(in.AgentPID, syscall.SIGSTOP); err != nil {
+					t.Fatal(err)
+				}
+				_, err = h.SendCommand(ctx, info.ID, host.Command{ID: hs.CommandID, Text: blockedPrompt()})
+				t.Fatal("unexpected completion before host kill", err)
+			}
+			if hs.InterruptID != "" {
+				out, err := h.InterruptCommand(ctx, info.ID, hs.InterruptID)
+				if err != nil || out.State != agent.Delivered {
+					t.Fatal("interrupt", out, err)
+				}
+				os.Exit(3)
+			}
+		}
 		hit := n == hs.CrashAt
 		if hs.CrashKind != "" {
 			hit = kind == hs.CrashKind
@@ -332,9 +362,23 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 			}
 			for _, c := range readConsumed(t, hs.Consumer) {
 				if c.Kind == agent.EventToolUse {
+					if hs.BeforeAck && !blockedInput(t, hs) {
+						continue
+					}
 					break poll
 				}
 			}
+		}
+		if hs.BeforeAck {
+			in, err := keeper.ReadInfo(filepath.Join(hs.KeeperDir, "1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := syscall.Kill(in.AgentPID, syscall.SIGCONT); err != nil {
+					t.Error(err)
+				}
+			}()
 		}
 		if hs.beforeKill != nil {
 			hs.beforeKill()
@@ -534,10 +578,40 @@ func copyRegistry(t *testing.T, from, to string) {
 	}
 }
 
+func blockedPrompt() string { return strings.Repeat("x", 512*1024) }
+
+func blockedInput(t *testing.T, hs hostSetup) bool {
+	t.Helper()
+	records, err := keeper.ReadJournal(filepath.Join(hs.KeeperDir, "1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range records {
+		if r.ID != "caller:"+hs.CommandID {
+			continue
+		}
+		if r.Kind == keeper.KindDone {
+			t.Fatal("write completed before kill")
+		}
+		if r.Kind == keeper.KindIn {
+			found = true
+		}
+	}
+	return found
+}
+
 func TestKeeper_CommandAfterHostKill(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		t.Run(fmt.Sprintf("before_ack_%t", before), func(t *testing.T) { checkCommandAfterKill(t, before) })
+	}
+}
+
+func checkCommandAfterKill(t *testing.T, before bool) {
 	hs := keptRunOpt(t, func(s *hostSetup) {
 		s.kill = true
 		s.CommandID = "message-1"
+		s.BeforeAck = before
 	})
 	h := hs.open(t)
 	defer h.Shutdown(context.Background())
@@ -548,8 +622,26 @@ func TestKeeper_CommandAfterHostKill(t *testing.T) {
 	id := sessions[0].Spec.ID
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := h.Send(host.WithCommandID(ctx, hs.CommandID), id, hs.Prompt); err != nil {
-		t.Fatal(err)
+	prompt := hs.Prompt
+	if before {
+		prompt = blockedPrompt()
+	}
+	prior, err := h.CommandOutcome(ctx, id, hs.CommandID)
+	if !before && prior.State != agent.Accepted {
+		t.Fatalf("missing accepted echo after replay: %+v", prior)
+	}
+	if err != nil || prior.Seq == 0 || prior.Keeper == "" {
+		t.Fatalf("lookup: %+v %v", prior, err)
+	}
+	if unseen, err := h.CommandOutcome(ctx, id, "other"); err != nil || unseen.State != agent.NotSeen || unseen.Keeper != prior.Keeper {
+		t.Fatalf("unseen: %+v %v", unseen, err)
+	}
+	if _, err := h.SendCommand(ctx, id, host.Command{ID: "other", Keeper: "replaced", Text: "unexpected"}); !errors.Is(err, agent.ErrKeeperChanged) {
+		t.Fatalf("replacement: %v", err)
+	}
+	out, err := h.SendCommand(ctx, id, host.Command{ID: hs.CommandID, Text: prompt, Keeper: prior.Keeper})
+	if err != nil || !out.Duplicate || out.Keeper == "" || (out.State != agent.Delivered && out.State != agent.Accepted) {
+		t.Fatalf("duplicate: %+v %v", out, err)
 	}
 	dirs, err := filepath.Glob(filepath.Join(hs.KeeperDir, "*", "journal.jsonl"))
 	if err != nil || len(dirs) != 1 {
@@ -562,7 +654,7 @@ func TestKeeper_CommandAfterHostKill(t *testing.T) {
 	var seq int64
 	delivered := 0
 	for _, r := range records {
-		if r.Kind == keeper.KindIn && strings.Contains(r.Line, hs.Prompt) {
+		if r.Kind == keeper.KindIn && strings.Contains(r.Line, prompt) {
 			if r.ID != "caller:"+hs.CommandID {
 				t.Fatalf("unexpected journal ID %q", r.ID)
 			}
@@ -575,8 +667,48 @@ func TestKeeper_CommandAfterHostKill(t *testing.T) {
 			delivered++
 		}
 	}
+	if !before {
+		rich, err := h.SendCommand(ctx, id, host.Command{ID: "parts", Keeper: prior.Keeper, Parts: []agent.Part{{Text: "hello"}}})
+		if err != nil || rich.Seq == 0 || rich.Duplicate {
+			t.Fatalf("parts: %+v %v", rich, err)
+		}
+		again, err := h.SendCommand(ctx, id, host.Command{ID: "parts", Keeper: prior.Keeper, Parts: []agent.Part{{Text: "hello"}}})
+		if err != nil || rich.Seq != again.Seq || !again.Duplicate {
+			t.Fatalf("parts retry: %+v %v", again, err)
+		}
+	}
 	if delivered != 1 {
 		t.Fatalf("successful stdin writes = %d, want 1", delivered)
+	}
+}
+
+func TestKeeper_InterruptCommandAfterCrash(t *testing.T) {
+	hs := keptRunOpt(t, func(s *hostSetup) { s.InterruptID = "stop-1" })
+	h := hs.open(t)
+	defer h.Shutdown(context.Background())
+	id := h.List()[0].Spec.ID
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	prior, err := h.CommandOutcome(ctx, id, hs.InterruptID)
+	if err != nil || prior.State != agent.Delivered {
+		t.Fatalf("lookup: %+v %v", prior, err)
+	}
+	out, err := h.InterruptCommand(ctx, id, hs.InterruptID, prior.Keeper)
+	if err != nil || !out.Duplicate || out.Seq != prior.Seq {
+		t.Fatalf("repeat: %+v %v", out, err)
+	}
+	records, err := keeper.ReadJournal(filepath.Join(hs.KeeperDir, "1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, r := range records {
+		if r.Kind == keeper.KindIn && strings.Contains(r.Line, `"subtype":"interrupt"`) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("interrupts = %d", count)
 	}
 }
 

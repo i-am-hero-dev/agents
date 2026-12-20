@@ -678,8 +678,17 @@ func (k *keeper) command(ctl *ctlConn, r request) (m message, o *outcome, dup bo
 	if r.Epoch != k.epoch || k.ctl != ctl {
 		return message{T: "err", ID: r.ID, Code: CodeFenced}, nil, false
 	}
-	if r.Op == "lookup" && k.cmds[r.ID] == nil {
-		return message{T: "ack", ID: r.ID}, nil, false
+	if r.Op == "lookup" {
+		prev := k.cmds[r.Line]
+		if prev == nil {
+			return message{T: "ack", ID: r.ID}, nil, false
+		}
+		select {
+		case <-prev.done:
+			return prev.answer(r.ID, true), nil, false
+		default:
+			return message{T: "err", ID: r.ID, Seq: prev.seq, Code: "pending"}, nil, false
+		}
 	}
 	if prev, ok := k.cmds[r.ID]; ok {
 		return message{}, prev, true // the same outcome again, once it is known

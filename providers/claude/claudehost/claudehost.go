@@ -130,7 +130,7 @@ func (s *Session) Capabilities() agent.Capabilities {
 		Resume: s.resume, Images: true, FileRefs: true, Steer: true,
 		SetModel: true, SetPermissionMode: true, Compact: true,
 		Approvals: true, Tasks: true, Release: s.resume, Cost: true,
-		Keep: s.kept,
+		Keep: s.kept, DurableCommandIDs: s.kept,
 	}
 }
 func (s *Session) Log() *agent.EventLog      { return s.log }
@@ -172,7 +172,10 @@ func Capabilities(c client.Config) transport.Capabilities {
 	return caps
 }
 
-func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
+func clientParts(parts []agent.Part) []client.Part {
+	if parts == nil {
+		return nil
+	}
 	cp := make([]client.Part, len(parts))
 	for i, p := range parts {
 		cp[i] = client.Part{Text: p.Text, File: p.File}
@@ -180,11 +183,37 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 			cp[i].Image = &client.Image{MediaType: p.Image.MediaType, Data: p.Image.Data}
 		}
 	}
-	err := s.cs.SendParts(ctx, cp)
+	return cp
+}
+
+func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
+	err := s.cs.SendParts(ctx, clientParts(parts))
 	if ie, ok := errors.AsType[*client.InputError](err); ok {
 		return &agent.InputError{Part: ie.Part, Reason: ie.Reason}
 	}
 	return s.started(err)
+}
+
+func (s *Session) SendCommand(ctx context.Context, cmd agent.Command) (agent.Outcome, error) {
+	if !s.kept {
+		return agent.Outcome{}, agent.ErrUnsupported
+	}
+	out, err := s.cs.SendCommand(ctx, cmd.ID, cmd.Keeper, cmd.Text, clientParts(cmd.Parts))
+	if ie, ok := errors.AsType[*client.InputError](err); ok {
+		return out, &agent.InputError{Part: ie.Part, Reason: ie.Reason}
+	}
+	if out.Duplicate || errors.Is(err, agent.ErrKeeperChanged) || errors.Is(err, agent.ErrCommandBusy) {
+		return out, err
+	}
+	return out, s.started(err)
+}
+
+func (s *Session) InterruptCommand(ctx context.Context, id, expected string) (agent.Outcome, error) {
+	return s.cs.InterruptCommand(ctx, id, expected)
+}
+
+func (s *Session) CommandOutcome(ctx context.Context, id string) (agent.Outcome, error) {
+	return s.cs.CommandOutcome(ctx, id)
 }
 
 func (s *Session) Reacquire(ctx context.Context) error {

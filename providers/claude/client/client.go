@@ -277,13 +277,17 @@ type Client struct {
 	// is read (lineLoop); New waits for it.
 	caughtUp     chan struct{}
 	caughtUpOnce sync.Once
-	catchErr     error       // set before caughtUp closes when the journal could not be read
-	unresolved   error       // kept: writes whose outcome the journal never recorded
-	keeperID     string      // kept: KeeperID of the keeper, on every event with a Seq
-	priorCost    float64     // kept, under qmu: total_cost_usd of the last committed result
-	priorSent    bool        // under qmu: priorCost went out on an event
-	lineOut      func(Event) // lineLoop's ordered output (kept processes); read loop only
-	kept         bool        // the process is a LineSource: lineLoop publishes the replayable events
+	catchErr     error // set before caughtUp closes when the journal could not be read
+	unresolved   error // kept: writes whose outcome the journal never recorded
+	// In journal order, match user echoes to delivered input sequences.
+	// Both are reconstructed on replay, including committed events.
+	userInputs     []int64
+	acceptedInputs map[int64]bool
+	keeperID       string      // kept: KeeperID of the keeper, on every event with a Seq
+	priorCost      float64     // kept, under qmu: total_cost_usd of the last committed result
+	priorSent      bool        // under qmu: priorCost went out on an event
+	lineOut        func(Event) // lineLoop's ordered output (kept processes); read loop only
+	kept           bool        // the process is a LineSource: lineLoop publishes the replayable events
 
 	// The read loop never blocks on a consumer: it appends to q and pump
 	// hands each event to OnEvent and to a waiting Query. An abandoned Query
@@ -901,13 +905,14 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string
 		}
 		c.settle(st, p.Response.RequestID, out, seq, emit)
 	case "control_request":
-		if replayed && p.Request.Subtype == "interrupt" {
+		if p.Request.Subtype == "interrupt" {
 			c.turnMu.Lock()
 			c.interrupted, c.ownTurnDue = true, false
 			c.turnMu.Unlock()
 		}
 	case "user":
 		c.turnMu.Lock()
+		c.userInputs = append(c.userInputs, seq)
 		steer := c.busy.Load()
 		if replayed {
 			c.sent++
@@ -1010,6 +1015,13 @@ func (c *Client) account(ev *claudecli.StreamEvent) Event {
 		// The CLI took a message: into the running turn when one is open,
 		// else as the start of a new turn.
 		steer := c.open
+		if len(c.userInputs) > 0 {
+			if c.acceptedInputs == nil {
+				c.acceptedInputs = make(map[int64]bool)
+			}
+			c.acceptedInputs[c.userInputs[0]] = true
+			c.userInputs = c.userInputs[1:]
+		}
 		c.taken++
 		c.open, c.echoing = true, true
 		c.busy.Store(true)

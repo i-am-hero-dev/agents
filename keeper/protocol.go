@@ -128,6 +128,8 @@ const (
 )
 
 var (
+	ErrPending     = errors.New("keeper: command already in flight")
+	ErrUnsupported = errors.New("keeper: lookup unsupported")
 	// ErrFenced: a newer controller attached; this one may not write.
 	ErrFenced = errors.New("keeper: fenced by a newer controller")
 	// ErrFailed: the keeper could not carry the command out (CodeFailed).

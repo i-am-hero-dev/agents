@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,8 +22,9 @@ type Conn struct {
 
 	c net.Conn
 
-	wsem chan struct{} // one request line at a time; a channel so ctx can abandon the wait
-	enc  *json.Encoder
+	lookupID atomic.Uint64
+	wsem     chan struct{} // one request line at a time; a channel so ctx can abandon the wait
+	enc      *json.Encoder
 
 	mu       sync.Mutex
 	recs     []Record // read but not yet taken by Next, at most maxQueue
@@ -224,10 +226,14 @@ func (k *Conn) WriteNote(ctx context.Context, id, line, note string) (int64, boo
 	return k.do(ctx, request{Op: "write", ID: id, Line: line, Note: note})
 }
 
-// Lookup waits for a known command's original result without executing it.
+// Lookup returns the original result, or ErrPending while a write is in flight.
 // A zero sequence and nil error mean the keeper has never seen the ID.
 func (k *Conn) Lookup(ctx context.Context, id string) (int64, error) {
-	seq, _, err := k.do(ctx, request{Op: "lookup", ID: id})
+	if id == "" {
+		return 0, errors.New("keeper: empty lookup id")
+	}
+	// Correlate each read independently of a write waiting on the same ID.
+	seq, _, err := k.do(ctx, request{Op: "lookup", ID: fmt.Sprintf("lookup-%d", k.lookupID.Add(1)), Line: id})
 	return seq, err
 }
 
@@ -256,7 +262,7 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 	}
 	if _, busy := k.waiting[r.ID]; busy {
 		k.mu.Unlock()
-		return 0, false, fmt.Errorf("keeper: command %q already in flight", r.ID)
+		return 0, false, ErrPending
 	}
 	k.waiting[r.ID] = ch
 	k.mu.Unlock()
@@ -301,6 +307,13 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 			return err
 		}
 		switch m.Code {
+		case CodeBadRequest:
+			if r.Op == "lookup" {
+				return 0, false, ErrUnsupported
+			}
+			return 0, false, fmt.Errorf("keeper: %s: %s", m.Code, m.Msg)
+		case "pending":
+			return m.Seq, false, ErrPending
 		case CodeFenced:
 			return 0, false, ErrFenced
 		case CodeExited:

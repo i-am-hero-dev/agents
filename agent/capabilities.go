@@ -41,6 +41,9 @@ type Capabilities struct {
 	// stopping it, and takes it over when it starts again. Its events carry
 	// a Source.
 	Keep bool `json:"keep"`
+	// DurableCommandIDs: Commands deduplicates IDs for the lifetime of
+	// the named keeper, including across host restarts.
+	DurableCommandIDs bool `json:"durable_command_ids,omitempty"`
 }
 
 // Keeper is implemented by sessions whose agent outlives the host
