@@ -85,6 +85,9 @@ type proc struct {
 // hours later); set it to deny after a while instead.
 func Open(cfg Config) (*Session, error) {
 	sc := cfg.SessionConfig
+	if sc.Keeper != nil && !transport.CanKeep(sc.Transport) {
+		return nil, &agent.UnsupportedError{Transport: fmt.Sprintf("%T", sc.Transport), What: "keep a process across host restarts"}
+	}
 	if sc.CanUseTool != nil || sc.OnAskUser != nil {
 		return nil, errors.New("claudehost: approvals go through Session.Approve; leave CanUseTool and OnAskUser nil")
 	}

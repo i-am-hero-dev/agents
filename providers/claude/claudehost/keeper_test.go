@@ -36,6 +36,11 @@ func TestMain(m *testing.M) {
 
 // hostSetup is what a host process (the child, or the test after it) needs.
 type hostSetup struct {
+	Docker     *transport.DockerSandbox
+	ID         string
+	configure  func(*hostSetup, string)
+	beforeKill func()
+
 	Registry  string   `json:"registry"`
 	KeeperDir string   `json:"keeper_dir"`
 	WorkDir   string   `json:"workdir"`
@@ -79,9 +84,13 @@ func (hs hostSetup) open(t testing.TB) *host.Host {
 func (hs hostSetup) opener() host.Opener {
 	exe, _ := os.Executable()
 	return func(spec host.Spec) (host.Session, error) {
+		var tr transport.Transport
+		if hs.Docker != nil {
+			tr = *hs.Docker
+		}
 		return Open(Config{SessionConfig: client.SessionConfig{
 			Config: client.Config{
-				Model: "haiku", WorkDir: hs.WorkDir, Env: hs.Env,
+				Transport: tr, Model: "haiku", WorkDir: hs.WorkDir, Env: hs.Env,
 				PermissionMode: hs.mode(),
 			},
 			ID: spec.ID, Existing: spec.Existing,
@@ -163,7 +172,7 @@ func childHost() int {
 	t := &exitTB{}
 	h := hs.open(t)
 	ctx := context.Background()
-	s, err := h.Create(host.Spec{})
+	s, err := h.Create(host.Spec{ID: hs.ID})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -252,12 +261,12 @@ func keptRunWith(t *testing.T, crashAt int, crashKind agent.EventKind, when stri
 
 func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 	t.Helper()
-	if _, err := exec.LookPath("claude"); err != nil {
+	var hs hostSetup
+	set(&hs)
+	if _, err := exec.LookPath("claude"); err != nil && hs.configure == nil {
 		t.Skip("claude binary not on PATH")
 	}
 	home := t.TempDir()
-	var hs hostSetup
-	set(&hs)
 	model := slowModel
 	if hs.Approving {
 		model = approvalModel
@@ -275,6 +284,9 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 	t.Cleanup(func() { os.RemoveAll(base) })
 	hs.Registry, hs.KeeperDir = filepath.Join(base, "reg"), filepath.Join(base, "k")
 	hs.WorkDir, hs.Env, hs.Consumer = t.TempDir(), srv.Env(home), filepath.Join(base, "consumer.jsonl")
+	if hs.configure != nil {
+		hs.configure(&hs, srv.URL)
+	}
 	hs.Prompt = "Run the slow command."
 	if hs.Approving {
 		hs.Mode, hs.Prompt = "default", "Create the file."
@@ -322,6 +334,9 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 					break poll
 				}
 			}
+		}
+		if hs.beforeKill != nil {
+			hs.beforeKill()
 		}
 		_ = cmd.Process.Kill()
 		<-waited

@@ -27,8 +27,9 @@ import (
 //
 // Its own diagnostics go to <Dir>.log, next to the directory.
 //
-// Only transports that build an *exec.Cmd (Local, DockerExec, SSH, ...) can
-// be wrapped; a Starter (the Docker Engine or sandbox backends) cannot.
+// DockerSandbox requires the docker CLI and a dedicated sandbox name.
+// Use KeeperTransport to scope it by session ID and remove it after Stop.
+// Other transports must build an *exec.Cmd.
 type Keeper struct {
 	// Inner builds the agent's command (default Local{}).
 	Inner Transport
@@ -75,7 +76,7 @@ func (k Keeper) Start(ctx context.Context, args []string, opt CommandOpts, stdio
 	if inner == nil {
 		inner = Local{}
 	}
-	if _, ok := inner.(Starter); ok {
+	if !CanKeep(inner) {
 		return nil, fmt.Errorf("transport: Keeper cannot wrap %T", inner)
 	}
 	// A directory in use belongs to another keeper: never attach to it (that
@@ -83,7 +84,23 @@ func (k Keeper) Start(ctx context.Context, args []string, opt CommandOpts, stdio
 	if ents, err := os.ReadDir(k.Dir); err == nil && len(ents) > 0 {
 		return nil, fmt.Errorf("transport: keeper directory %s is in use", k.Dir)
 	}
-	agent := inner.Command(context.Background(), args, opt) // the agent outlives ctx
+	if d, ok := dockerSandbox(inner); ok {
+		cmd, err := d.keptCommand(ctx, k.Dir, args, opt)
+		if err != nil {
+			return nil, err
+		}
+		p, err := k.launch(ctx, cmd)
+		if err != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), engineTimeout)
+			defer cancel()
+			return nil, errors.Join(err, d.Down(cleanup))
+		}
+		return p, nil
+	}
+	return k.launch(ctx, inner.Command(context.Background(), args, opt))
+}
+
+func (k Keeper) launch(ctx context.Context, agent *exec.Cmd) (Process, error) {
 	argv := append([]string(nil), k.KeeperArgv[1:]...)
 	argv = append(argv, "-dir", k.Dir)
 	if k.Tracker != "" {

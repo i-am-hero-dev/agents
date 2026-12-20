@@ -204,15 +204,22 @@ func (d DockerSandbox) Down(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ids, err := d.Engine.ListContainers(ctx, map[string]string{labelSandbox: s.Name})
+	return d.Engine.removeSandbox(ctx, s.Name)
+}
+
+func (e Engine) removeSandbox(ctx context.Context, name string) error {
+	if !nameRe.MatchString(name) {
+		return fmt.Errorf("invalid sandbox name %q", name)
+	}
+	ids, err := e.ListContainers(ctx, map[string]string{labelSandbox: name})
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, id := range ids {
-		errs = append(errs, d.Engine.RemoveContainer(ctx, id))
+		errs = append(errs, e.RemoveContainer(ctx, id))
 	}
-	errs = append(errs, d.Engine.RemoveNetwork(ctx, d.netName(s)))
+	errs = append(errs, e.RemoveNetwork(ctx, name+"-net"))
 	return errors.Join(errs...)
 }
 
@@ -302,15 +309,13 @@ func (d DockerSandbox) agentSpec(s Sandbox, args []string, opt CommandOpts, runI
 	}
 }
 
-// Start creates the run's container, attaches its stdio, starts it, and
-// returns it as a Process. The container is removed when Wait returns.
-func (d DockerSandbox) Start(ctx context.Context, args []string, opt CommandOpts, stdio Stdio) (Process, error) {
+func (d DockerSandbox) createAgent(ctx context.Context, args []string, opt CommandOpts) (string, error) {
 	s, err := d.spec()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if err := d.Up(ctx); err != nil {
-		return nil, err
+		return "", err
 	}
 	runID := opt.RunID
 	if runID == "" {
@@ -320,8 +325,20 @@ func (d DockerSandbox) Start(ctx context.Context, args []string, opt CommandOpts
 	defer cancel()
 	id, err := d.Engine.CreateContainer(cctx, s.Name+"-"+runID, d.agentSpec(s, args, opt, runID))
 	if err != nil {
-		return nil, fmt.Errorf("sandbox container: %w", err)
+		return "", fmt.Errorf("sandbox container: %w", err)
 	}
+	return id, nil
+}
+
+// Start creates the run's container, attaches its stdio, starts it, and
+// returns it as a Process. The container is removed when Wait returns.
+func (d DockerSandbox) Start(ctx context.Context, args []string, opt CommandOpts, stdio Stdio) (Process, error) {
+	id, err := d.createAgent(ctx, args, opt)
+	if err != nil {
+		return nil, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, engineTimeout)
+	defer cancel()
 	p := &engineProcess{e: d.Engine, id: id, exited: make(chan struct{})}
 	fail := func(err error) (Process, error) {
 		rctx, rcancel := context.WithTimeout(context.Background(), engineTimeout)

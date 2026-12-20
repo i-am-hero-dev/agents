@@ -216,7 +216,7 @@ func TestKeeperStartRefusals(t *testing.T) {
 	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{Stdin: strings.NewReader("")}); err == nil {
 		t.Fatal("own stdin accepted")
 	}
-	k.Inner = DockerSandbox{}
+	k.Inner = AppleSandbox{}
 	if _, err := k.Start(ctx, nil, CommandOpts{}, Stdio{}); err == nil {
 		t.Fatal("a Starter accepted")
 	}

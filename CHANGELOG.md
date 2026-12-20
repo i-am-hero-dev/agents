@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-20
+
+### Added
+- A keeper can run Claude in a DockerSandbox using the Docker CLI. A new host can reattach and replay events after a crash. Shutdown preserves the agent, gateway and network. Stop and Remove clean them up.
+- Engine.KeptContainers and Engine.RemoveKeptSandbox find and clean up orphaned containers by session ID.
+
+### Changed
+- Kept sessions reject mounts that expose the keeper directory. AppleSandbox reports keeping a session as unsupported.
+
 ## [0.0.3] - 2026-12-20
 
 ### Added

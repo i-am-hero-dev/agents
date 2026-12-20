@@ -53,6 +53,9 @@ type SessionConfig struct {
 	// outlives this host. Keeper.Dir is a base directory: each process gets
 	// its own numbered one under it (1, 2, ...), whose journal stays until
 	// it is retired. Keeper.Inner is replaced by Config.Transport.
+	// DockerSandbox uses a dedicated name derived from ID. Detach leaves
+	// its containers and network running. Stop and Close remove them.
+	// Use Engine.RemoveKeptSandbox with ID for orphaned resources.
 	//
 	// Detach leaves the agent running. The first start (TakeOver, Send,
 	// Reacquire) of a later Session with the same Keeper.Dir delivers what
@@ -106,6 +109,13 @@ func OpenSession(cfg SessionConfig) (*Session, error) {
 	}
 	if !uuidRe.MatchString(cfg.ID) {
 		return nil, fmt.Errorf("client: session ID %q is not a UUID", cfg.ID)
+	}
+	if cfg.Keeper != nil {
+		var err error
+		cfg.Transport, err = transport.KeeperTransport(cfg.Transport, cfg.ID, cfg.Keeper.Dir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Holder == "" {
 		cfg.Holder = fmt.Sprintf("agents pid %d", os.Getpid())
@@ -486,11 +496,31 @@ func (s *Session) stop(ctx context.Context, why string) error {
 	} else if c != nil {
 		_ = c.Close()
 	}
+	if why != "detach" {
+		if cleanupErr := s.cleanupSandbox(c); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}
 	if uerr := s.lock.Unlock(); uerr != nil && err == nil {
 		err = uerr
 	}
 	s.lock = nil
 	return err
+}
+
+// Keep the writer lock through teardown. A fenced controller must
+// leave the new controller's sandbox alone.
+func (s *Session) cleanupSandbox(c *Client) error {
+	d, ok := s.cfg.Transport.(transport.DockerSandbox)
+	if !ok || s.cfg.Keeper == nil || c == nil {
+		return nil
+	}
+	if p, ok := c.proc.(interface{ AgentRuns() bool }); ok && p.AgentRuns() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return d.Down(ctx)
 }
 
 // armIdle (re)starts the idle timer.
@@ -538,6 +568,7 @@ func (s *Session) idleCheck() {
 	s.cur.Store(nil)
 	c.enqueue(Event{Kind: EventStopped, Text: "idle"})
 	_ = c.Close()
+	_ = s.cleanupSandbox(c)
 }
 
 // takeOver delivers what the keeper journals in Keeper.Dir hold after

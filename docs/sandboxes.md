@@ -72,6 +72,21 @@ docker build -f gateway/Dockerfile -t agents/gateway:dev .
 docker build -f sandbox/Dockerfile -t agents/agent:2.1.332 sandbox/
 ```
 
+### Keeping a Docker session across host restarts
+
+Set `client.SessionConfig.Keeper` and use a writable `SessionMount`.
+Keep the journal directory outside the workspace and every bind mount.
+The host needs the Docker CLI on PATH. The keeper attaches the CLI to a
+container created with the regular sandbox limits and gateway policy.
+
+Each kept session gets its own sandbox named `kept-<session-id>`.
+Reuse the session ID, keeper directory, transcript mount and Docker daemon
+on recovery. `Host.Shutdown` detaches. `Session.Stop` and `Host.Remove`
+tear down the containers and network. If a keeper is gone, inspect the
+containers with `engine.KeptContainers(ctx, sessionID)` and call
+`engine.RemoveKeptSandbox(ctx, sessionID)` after checking ownership.
+Apple containers do not support kept sessions.
+
 ## Apple container
 
 Same spec and routes as Docker:
