@@ -896,3 +896,39 @@ func TestCommitRetryAfterFailedSave(t *testing.T) {
 		t.Fatalf("records %+v", recs)
 	}
 }
+
+// A delayed commit of an event from an older keeper, after an event of a
+// newer keeper was committed, does not move the cursor back; it survives a
+// reload.
+func TestCommitAcrossKeepersNeverRewinds(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "reg")
+	reg, err := host.OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(spec host.Spec) (agent.Session, error) { return hosttest.New(spec.ID), nil }
+	h, err := host.New(host.Config{Open: open, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, err := h.Create(host.Spec{ID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := s.Log().Append(agent.Event{Kind: agent.EventText, Text: "a", Source: &agent.Source{Keeper: "k1", Seq: 90}})
+	newer := s.Log().Append(agent.Event{Kind: agent.EventText, Text: "b", Source: &agent.Source{Keeper: "k2", Seq: 3}})
+	if err := h.Commit("c", newer.Seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Commit("c", old.Seq); err != nil { // the late ACK
+		t.Fatal(err)
+	}
+	recs, _ := reg.Load()
+	if len(recs) != 1 || recs[0].Spec.Committed == nil || recs[0].Spec.Committed.Keeper != "k2" || recs[0].Spec.CommittedAt != newer.Seq {
+		t.Fatalf("records %+v", recs[0].Spec)
+	}
+	if got := h.List()[0].Spec.Committed; got == nil || got.Keeper != "k2" {
+		t.Fatalf("in memory %+v", got)
+	}
+}

@@ -675,7 +675,9 @@ func (c *Client) lineLoop(ls transport.LineSource) {
 			if pe, ok := permissionEventOf(req); ok {
 				st.perms[req.RequestID] = pe
 				if emit {
-					st.out(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq})
+					// Answered before the attach: history, nobody may
+					// answer it again.
+					st.out(Event{Kind: EventPermission, Permission: &pe, Seq: l.Seq, Settled: replayed && !pending[req.RequestID]})
 				}
 			}
 			switch {

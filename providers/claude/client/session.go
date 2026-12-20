@@ -85,6 +85,10 @@ type Session struct {
 	idle   *time.Timer
 
 	keptTaken bool // under mu: the journals in Keeper.Dir were delivered (take-over done)
+	// delivered: per keeper, the last journal seq this Session emitted
+	// (written by emit, read by recover).
+	deliveredMu sync.Mutex
+	delivered   map[string]int64
 
 	hasTranscript atomic.Bool
 	lastActive    atomic.Int64 // unix nanos of the last event or Send
@@ -165,6 +169,14 @@ func isDone(c *Client) bool {
 
 // emit hands one event to the caller's OnEvent, never two at once.
 func (s *Session) emit(e Event) {
+	if e.Seq > 0 && e.Keeper != "" {
+		s.deliveredMu.Lock()
+		if s.delivered == nil {
+			s.delivered = map[string]int64{}
+		}
+		s.delivered[e.Keeper] = max(s.delivered[e.Keeper], e.Seq)
+		s.deliveredMu.Unlock()
+	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
@@ -203,6 +215,13 @@ func (s *Session) ensure(ctx context.Context) (*Client, error) {
 		}
 		_ = c.Close() // reap the dead one; its exit was already reported
 		s.cur.Store(nil)
+		if s.cfg.Keeper != nil {
+			// A kept Client ends when its agent exits or when only its
+			// connection to the keeper was lost (fenced, fell behind): the
+			// agent may run on. Take the journals over again; a new keeper
+			// starts only once every earlier agent is seen to have ended.
+			s.keptTaken = false
+		}
 	}
 	locked := false // this call took the lock: drop it again if New fails
 	if s.cfg.LockDir != "" && s.lock == nil {
@@ -590,6 +609,11 @@ func (s *Session) recover(ctx context.Context, dir string) (*Client, bool, error
 			cfg.Committed = seq
 		}
 	}
+	// What this Session already emitted from that journal (an earlier
+	// connection, lost) is not emitted again.
+	s.deliveredMu.Lock()
+	cfg.Committed = max(cfg.Committed, s.delivered[id])
+	s.deliveredMu.Unlock()
 	n := s.procs + 1
 	cfg.OnEvent = func(e Event) { e.Proc = n; s.emit(e) }
 	cfg.onRead = s.sawLine

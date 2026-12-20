@@ -340,7 +340,9 @@ func (s *Session) emit(e client.Event) {
 			// as a consumer sees it.
 			pe := e.Permission
 			a := agent.Approval{ID: pe.RequestID, Tool: pe.ToolName, AgentID: pe.AgentID, Description: pe.Description, Input: pe.Input}
-			s.approvals.Open(a)
+			if !e.Settled {
+				s.approvals.Open(a)
+			}
 			s.log.Append(agent.Event{Time: e.Time, Kind: agent.EventApproval, Approval: &a, Source: &agent.Source{Keeper: e.Keeper, Seq: e.Seq}})
 		case client.EventPermissionDone:
 			s.approvals.Drop(e.Permission.RequestID)

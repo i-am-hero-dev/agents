@@ -82,6 +82,10 @@ type Event struct {
 	// result not emitted (Config.Committed), so a consumer measures the
 	// next turn's cost from it, not from 0.
 	PriorCost float64
+	// Settled (EventPermission of a kept process): a request read from the
+	// journal that was answered before this attach. It is history; no
+	// callback runs for it and it must not be offered for an answer.
+	Settled bool
 
 	barrier chan struct{} // eventBarrier: closed when the pump reaches it
 	epoch   int64         // EventStream: results read before this line (see Client.results)

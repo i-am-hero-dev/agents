@@ -617,3 +617,38 @@ func TestReattachCommittedPendingAnnouncedAgain(t *testing.T) {
 		t.Fatalf("events at New: %+v", evs)
 	}
 }
+
+// A request answered before the attach comes back from the journal as
+// Settled history; one still pending at attach does not.
+func TestReattachSettledRequestIsHistory(t *testing.T) {
+	f := newFakeKept(keeper.Snapshot{Running: true, LastSeq: 5, Pending: []keeper.Pending{{RequestID: "B", Seq: 4}}},
+		[]transport.Line{out(1, askA), in(2, answer), done(3, 2), out(4, askB), out(5, `{"type":"system","subtype":"status"}`)})
+	var mu sync.Mutex
+	var evs []Event
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{Process: f,
+		OnEvent: func(e Event) { mu.Lock(); evs = append(evs, e); mu.Unlock() },
+		CanUseTool: func(ctx context.Context, _ string, _ json.RawMessage, _ PermissionContext) (PermissionResult, error) {
+			<-ctx.Done()
+			return PermissionResult{}, ctx.Err()
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Detach()
+	mu.Lock()
+	defer mu.Unlock()
+	got := map[string]bool{}
+	for _, e := range evs {
+		if e.Kind == EventPermission {
+			got[e.Permission.RequestID] = e.Settled
+		}
+	}
+	if s, ok := got["A"]; !ok || !s {
+		t.Fatalf("A (answered) not settled history: %v", got)
+	}
+	if s, ok := got["B"]; !ok || s {
+		t.Fatalf("B (pending) marked settled: %v", got)
+	}
+}

@@ -201,3 +201,67 @@ func waitGone(t *testing.T, dir string) {
 	}
 	t.Fatal("the keeper did not go")
 }
+
+// The host stays up but loses its connection to the keeper (another
+// controller fenced it): the agent runs on, so the next call attaches to
+// the same keeper again instead of starting a second one, and the events
+// this Session already emitted are not emitted twice.
+func TestKeeper_SessionControllerLost(t *testing.T) {
+	env := fakeClaude(t, memoryModel)
+	kt := keptBase(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	var log keptLog
+	s, err := OpenSession(SessionConfig{
+		Config: Config{Model: "haiku", WorkDir: t.TempDir(), Env: env, OnEvent: log.add},
+		ID:     NewSessionID(), Keeper: &kt,
+		Committed: func() (string, int64) { return "", 0 }, // the consumer committed nothing
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Query(ctx, "Remember: the code word is ALPHA-42. Reply OK.", nil); err != nil {
+		t.Fatal(err)
+	}
+	dir1 := filepath.Join(kt.Dir, "1")
+	id1 := KeeperID(dir1)
+	c := s.cur.Load()
+	// A second controller fences this one; it lets go at once.
+	k, err := keeper.Attach(ctx, dir1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Close()
+	select {
+	case <-c.Done():
+	case <-ctx.Done():
+		t.Fatal("the fenced client did not end")
+	}
+	turn, err := s.Query(ctx, "What is the code word?", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(turn.Text, "ALPHA-42") {
+		t.Fatalf("reply %q", turn.Text)
+	}
+	if _, err := os.Stat(filepath.Join(kt.Dir, "2")); !os.IsNotExist(err) {
+		t.Fatalf("a second keeper was started: %v", err)
+	}
+	if KeeperID(dir1) != id1 {
+		t.Fatal("keeper 1 was replaced")
+	}
+	seen := map[int64]bool{}
+	for _, e := range log.all() {
+		if e.Seq == 0 {
+			continue
+		}
+		if e.Keeper != id1 {
+			t.Fatalf("event from keeper %q", e.Keeper)
+		}
+		if seen[e.Seq] && e.Kind != EventPermission {
+			t.Fatalf("seq %d emitted twice (%s)", e.Seq, e.Kind)
+		}
+		seen[e.Seq] = true
+	}
+}

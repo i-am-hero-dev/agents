@@ -43,6 +43,10 @@ type Spec struct {
 	// (Capabilities.Keep): taken over after a host restart, it emits only
 	// what follows (the Opener passes it on, e.g. claudehost.CommittedFrom).
 	Committed *agent.Source `json:"committed,omitempty"`
+	// CommittedAt is the host EventLog seq of the event Committed came
+	// from. Log seqs only grow (across keepers and host restarts), so a
+	// delayed commit of an older event never moves Committed back.
+	CommittedAt int64 `json:"committed_at,omitempty"`
 	// Counted is, per keeper, the journal seq of the last turn result whose
 	// cost is in the record's SpentUSD (saved with it, from a Session that
 	// has SpentMark). The Opener passes it on (claudehost Config.Counted) so
@@ -355,17 +359,17 @@ func (h *Host) Commit(id string, seq int64) error {
 	e.commitMu.Lock()
 	defer e.commitMu.Unlock()
 	e.mu.Lock()
-	prev := e.spec.Committed
-	if e.committedSaved && prev != nil && prev.Keeper == src.Keeper && (prev.Seq > src.Seq || prev.Seq == src.Seq && prev.Part >= src.Part) {
+	prev, prevAt := e.spec.Committed, e.spec.CommittedAt
+	if seq < prevAt || seq == prevAt && e.committedSaved {
 		e.mu.Unlock()
-		return nil // already past it, and saved
+		return nil // already past it (a late commit of an older event), or saved
 	}
 	c := *src
-	e.spec.Committed = &c
+	e.spec.Committed, e.spec.CommittedAt = &c, seq
 	e.mu.Unlock()
 	if err := h.save(e); err != nil {
 		e.mu.Lock()
-		e.spec.Committed, e.committedSaved = prev, false
+		e.spec.Committed, e.spec.CommittedAt, e.committedSaved = prev, prevAt, false
 		e.mu.Unlock()
 		return err
 	}

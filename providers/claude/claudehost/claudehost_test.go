@@ -326,3 +326,29 @@ func TestCostPerProcess(t *testing.T) {
 		t.Fatal("process 1 is not marked exited")
 	}
 }
+
+// A kept session's approval read from the journal as settled history is
+// published but cannot be answered; a pending one can.
+func TestKeptSettledApprovalNotAnswerable(t *testing.T) {
+	s := &Session{kept: true, log: agent.NewEventLog(0, 0)}
+	s.emit(client.Event{Kind: client.EventPermission, Seq: 1, Keeper: "k", Settled: true,
+		Permission: &client.PermissionEvent{RequestID: "A", ToolName: "Bash"}})
+	s.emit(client.Event{Kind: client.EventPermission, Seq: 4, Keeper: "k",
+		Permission: &client.PermissionEvent{RequestID: "B", ToolName: "Bash"}})
+	if err := s.Approve(context.Background(), "A", agent.Decision{Allow: true}); !errors.Is(err, agent.ErrUnknownApproval) {
+		t.Fatalf("answering settled history: %v", err)
+	}
+	if err := s.Approve(context.Background(), "B", agent.Decision{Allow: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	evs, _ := s.log.Since(0)
+	for _, e := range evs {
+		if e.Kind == agent.EventApproval {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d approval events, want 2", n)
+	}
+}
