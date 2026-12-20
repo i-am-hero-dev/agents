@@ -309,6 +309,8 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 	defer e.retryMu.Unlock()
 	e.mu.Lock()
 	held := e.rec.Intervention != "" || e.rec.Failed != ""
+	hold0 := e.rec.Intervention + "\x00" + e.rec.Failed
+	turn0 := e.rec.Turn
 	e.mu.Unlock()
 	if !held {
 		return fmt.Errorf("host: %s: nothing to retry", id)
@@ -338,8 +340,18 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 			return h.liftHold(e, "retry: the kept agent is still running")
 		}
 	}
+	// The last step is atomic with respect to Send (which lifts a hold under
+	// opMu): if a person's new turn lifted the hold while we waited above,
+	// nothing is sent.
+	e.touch()
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
 	e.mu.Lock()
 	r := &e.rec
+	if r.Intervention+"\x00"+r.Failed != hold0 || r.Turn != turn0 || hold0 == "\x00" {
+		e.mu.Unlock()
+		return fmt.Errorf("host: %s: nothing to retry", id)
+	}
 	prev := *r
 	r.Intervention, r.Failed = "", ""
 	r.Attempts = 1
@@ -356,10 +368,12 @@ func (h *Host) Retry(ctx context.Context, id string) error {
 		return err
 	}
 	e.s.Log().Append(Event{Kind: agent.EventRecovered, Text: msg})
-	err = h.start(ctx, id, func(s Session) error { return s.Send(ctx, msg) }, true)
+	wasLive, err := h.startHeld(ctx, e, func(s Session) error { return s.Send(ctx, msg) }, true)
 	if err != nil {
 		rollback()
 		h.saved(e)
+	} else if wasLive {
+		h.wantTrim()
 	}
 	return err
 }

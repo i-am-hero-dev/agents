@@ -1083,3 +1083,31 @@ func TestRetryTookOverSaveFails(t *testing.T) {
 		t.Fatalf("Retry after repair: %v", err)
 	}
 }
+
+// A person's Send starts a new turn (and lifts the hold) while Retry waits
+// in TakeOver: Retry sends no stale self-check into it.
+func TestRetryLosesToPersonSend(t *testing.T) {
+	ctx := context.Background()
+	k := &keptFake{Session: hosttest.New("a")}
+	h, s := keptIntervention(t, k, host.Config{})
+	defer h.Shutdown(ctx)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	k.take = func() (bool, error) { close(entered); <-release; return false, nil }
+	errc := make(chan error, 1)
+	go func() { errc <- h.Retry(ctx, "a") }()
+	<-entered
+	if err := h.Send(ctx, "a", "hang Bash y"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, agent.EventToolUse, 2, nil)
+	close(release)
+	err := <-errc
+	if err == nil || !strings.Contains(err.Error(), "nothing to retry") {
+		t.Fatalf("Retry: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := k.sent(); n != 2 { // the first turn and the person's new one
+		t.Fatalf("messages: %d, want 2 (no self-check)", n)
+	}
+}

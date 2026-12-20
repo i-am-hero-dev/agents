@@ -885,6 +885,11 @@ func (h *Host) start(ctx context.Context, id string, do func(Session) error, sen
 func (h *Host) startLocked(ctx context.Context, e *entry, do func(Session) error, sends bool) (wasLive bool, err error) {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
+	return h.startHeld(ctx, e, do, sends)
+}
+
+// startHeld is startLocked for a caller that already holds e.opMu.
+func (h *Host) startHeld(ctx context.Context, e *entry, do func(Session) error, sends bool) (wasLive bool, err error) {
 	// Again under opMu: Shutdown and Remove take it before they stop the
 	// agent, so after this no start can follow them.
 	h.mu.Lock()
