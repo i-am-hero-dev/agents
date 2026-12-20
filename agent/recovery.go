@@ -53,6 +53,11 @@ type Recovery struct {
 	// reason it was given up. At most one is set.
 	Intervention string `json:"intervention,omitempty"`
 	Failed       string `json:"failed,omitempty"`
+	// Incomplete: the host skipped events of this turn (its watcher fell
+	// behind the event log), so the state above may be stale. Such a turn
+	// is never resumed on its own, a lost one goes to a person. Cleared when
+	// the next turn starts.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // RecoveryMessage is the default self-check message sent when a turn's

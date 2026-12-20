@@ -174,6 +174,102 @@ func TestCommitAfterShutdown(t *testing.T) {
 	if err := h.Commit("a", ev.Seq); err != nil {
 		t.Fatal(err)
 	}
+	// An event the stopped watcher never applied is not certified.
+	late := s.Log().Append(Event{Kind: EventText, Text: "y", Source: &agent.Source{Keeper: "k", Seq: 2}})
+	if err := h.Commit("a", late.Seq); err == nil {
+		t.Fatal("committed an event the watcher never applied")
+	}
+	if r := loadRec(t, reg, "a"); r.Spec.Committed == nil || r.Spec.Committed.Seq != 1 {
+		t.Fatalf("cursor moved past an unapplied event: %+v", r.Spec.Committed)
+	}
+}
+
+// A runtime re-attach that finds the agent gone waits for the replay the
+// take-over appended: a turn that ended there gets no self-check.
+func TestReattachWaitsForReplay(t *testing.T) {
+	reg, _ := testReg(t)
+	var fk *keeperFake
+	h, err := New(Config{Registry: reg, Open: func(s Spec) (Session, error) {
+		fk = &keeperFake{logOnly: newLogOnly(s.ID), take: func(l *logOnly) (bool, error) {
+			l.log.Append(Event{Kind: EventTurnEnd})
+			return false, nil
+		}}
+		return fk, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, _ := h.Create(Spec{ID: "a"})
+	s.Log().Append(Event{Kind: EventAccepted, Text: "go"})
+	waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.Active })
+	defer slowObserve(60 * time.Millisecond)()
+	s.Log().Append(Event{Kind: EventExited, Detached: true})
+	time.Sleep(400 * time.Millisecond)
+	if hasKind(fk, 0, agent.EventRecovered) || hasKind(fk, 0, agent.EventIntervention) {
+		t.Fatal("a turn that ended in the replay was recovered")
+	}
+}
+
+// At startup a watcher that cannot apply the replay in time defers: the
+// saved self-check stays, nothing is recovered, the event says why.
+func TestStartupDefersWhenReplayNotApplied(t *testing.T) {
+	reg, dir := testReg(t)
+	h1, err := New(Config{Registry: reg, RecoveryMessage: func(agent.Recovery) string { return "check it" },
+		Open: func(s Spec) (Session, error) { return &keeperFake{logOnly: newLogOnly(s.ID)}, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := h1.Create(Spec{ID: "a"})
+	s.Log().Append(Event{Kind: EventAccepted, Text: "go"})
+	s.Log().Append(Event{Kind: EventExited, Err: "killed"})
+	waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.SelfCheck != "" })
+
+	gate := make(chan struct{})
+	testBeforeObserve = func(ev Event) {
+		if ev.Kind == EventTurnEnd {
+			<-gate
+		}
+	}
+	old := settleWait
+	settleWait = 50 * time.Millisecond
+	defer func() { testBeforeObserve, settleWait = nil, old }()
+	var fk *keeperFake
+	reg2 := copyRegistry(t, dir)
+	after := loadRec(t, reg2, "a").NextSeq - 1
+	h2, err := New(Config{Registry: reg2, Open: func(s Spec) (Session, error) {
+		fk = &keeperFake{logOnly: newLogOnly(s.ID), take: func(l *logOnly) (bool, error) {
+			l.log.Append(Event{Kind: EventTurnEnd})
+			return false, nil
+		}}
+		return fk, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Shutdown(context.Background())
+	defer close(gate)
+	if got := h2.sessions["a"].recovery().SelfCheck; got != "check it" {
+		t.Fatalf("self-check cleared before the replay was applied: %q", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if hasKind(fk, after, agent.EventRecovered) || hasKind(fk, after, agent.EventIntervention) {
+		t.Fatal("recovered on a half-applied replay")
+	}
+	evs, err := fk.Log().Since(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range evs {
+		found = found || ev.Kind == EventOther && strings.HasPrefix(ev.Text, "recovery deferred")
+	}
+	if !found {
+		t.Fatal("no deferred event")
+	}
+	if len(h2.LoadErrors()) == 0 {
+		t.Fatal("no load error")
+	}
 }
 
 // slowObserve makes the watcher lag behind the log.

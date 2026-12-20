@@ -2,10 +2,13 @@ package host
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/i-am-hero-dev/agents/agent"
 )
 
 // A turn end that comes while the watcher recovers from a gap is still acted
@@ -82,4 +85,64 @@ func (s *logOnly) State() State                                    { return Stat
 func (s *logOnly) Close() error                                    { s.log.Close(); return nil }
 func (s *logOnly) Events(ctx context.Context, after int64) (<-chan Event, error) {
 	return s.log.Follow(ctx, after)
+}
+
+// A gap hides a TurnEnd from the watcher: the record says it is incomplete,
+// a later commit does not hide that, and a crash goes to a person.
+func TestGapMakesRecoveryIncomplete(t *testing.T) {
+	release := make(chan struct{})
+	var once atomic.Bool
+	testWatchGap = func() bool {
+		if once.CompareAndSwap(false, true) {
+			<-release
+			return true
+		}
+		return false
+	}
+	defer func() { testWatchGap = nil }()
+	reg, _ := testReg(t)
+	h, err := New(Config{Registry: reg, Open: func(s Spec) (Session, error) { return newLogOnly(s.ID), nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	s, _ := h.Create(Spec{ID: "a"})
+	e := h.sessions["a"]
+	e.mu.Lock()
+	e.rec.Active = true
+	e.mu.Unlock()
+	s.Log().Append(Event{Kind: EventToolUse, Tool: &agent.ToolCall{ID: "t1", Name: "Bash"}})
+	s.Log().Append(Event{Kind: EventTurnEnd}) // hidden by the gap
+	close(release)
+	waitRec(t, reg, "a", func(r Record) bool { return r.Recovery != nil && r.Recovery.Incomplete })
+	ev := s.Log().Append(Event{Kind: EventText, Text: "x", Source: &agent.Source{Keeper: "k", Seq: 9}})
+	if err := h.Commit("a", ev.Seq); err != nil {
+		t.Fatal(err)
+	}
+	if r := loadRec(t, reg, "a"); r.Recovery == nil || !r.Recovery.Incomplete {
+		t.Fatalf("committed record is not marked incomplete: %+v", r.Recovery)
+	}
+	s.Log().Append(Event{Kind: EventExited, Err: "killed"})
+	deadline := time.Now().Add(3 * time.Second)
+	for !hasKind(s, 0, agent.EventIntervention) {
+		if time.Now().After(deadline) {
+			t.Fatal("no intervention")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hasKind(s, 0, agent.EventRecovered) {
+		t.Fatal("resumed on an incomplete state")
+	}
+	if r := e.recovery(); !strings.Contains(r.Intervention, "recovery state incomplete") {
+		t.Fatalf("intervention: %q", r.Intervention)
+	}
+	// A new turn is observed from its start.
+	s.Log().Append(Event{Kind: EventAccepted, Text: "next"})
+	deadline = time.Now().Add(3 * time.Second)
+	for e.recovery().Incomplete {
+		if time.Now().After(deadline) {
+			t.Fatal("Incomplete not cleared by a new turn")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

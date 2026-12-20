@@ -285,14 +285,10 @@ func New(cfg Config) (*Host, error) {
 						h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: %w", rec.Spec.ID, err))
 					} else {
 						// The journal tail is in the log; decide only once
-						// the watcher has applied all of it.
-						wctx, cancel := context.WithTimeout(context.Background(), CommitWait)
-						werr := e.waitApplied(wctx, s.Log().Last())
-						cancel()
-						if werr != nil {
-							h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: the journal was not applied: %w", rec.Spec.ID, werr))
-						}
-						if !took {
+						// the watcher has applied all of it, else defer.
+						if !h.settledAfterTakeOver(e) {
+							h.loadErrs = append(h.loadErrs, fmt.Errorf("host: take over %s: the journal was not applied, recovery deferred", rec.Spec.ID))
+						} else if !took {
 							goneKept = append(goneKept, e) // no keeper runs: the turn is lost
 							e.mu.Lock()
 							if e.rec.SelfCheck == loaded.SelfCheck && e.rec.Attempts == loaded.Attempts {
@@ -441,6 +437,26 @@ func (h *Host) Commit(id string, seq int64) error {
 // CommitWait is how long Commit waits for the watcher to handle the event.
 const CommitWait = 10 * time.Second
 
+// settleWait bounds settledAfterTakeOver (a var so tests can shorten it).
+var settleWait = CommitWait
+
+// settledAfterTakeOver waits until the watcher applied the whole log (the
+// journal tail a take-over appended). If it did not in time, recovery must
+// not decide on a half-applied turn: it says so in the log and reports
+// false, and the next host start or a Retry decides.
+func (h *Host) settledAfterTakeOver(e *entry) bool {
+	ctx, cancel := h.quitCtx()
+	defer cancel()
+	ctx, cancel2 := context.WithTimeout(ctx, settleWait)
+	defer cancel2()
+	err := e.waitApplied(ctx, e.s.Log().Last())
+	if err == nil {
+		return true
+	}
+	e.s.Log().Append(Event{Kind: EventOther, Text: "recovery deferred: the replay was not applied", Err: err.Error()})
+	return false
+}
+
 // CommitContext is Commit with the wait for the watcher bounded by ctx; on
 // ctx's end nothing is saved and its error is returned. It never waits for
 // a watcher that is not running (after Shutdown or Remove it just saves).
@@ -522,14 +538,19 @@ func (e *entry) notifyApplied() {
 	e.appliedCh = make(chan struct{})
 }
 
-// waitApplied blocks until the watcher handled the log through seq, the
-// watcher is not running (nothing will move), or ctx ends (its error).
+// waitApplied blocks until the watcher handled the log through seq. It fails
+// when ctx ends (its error) or the watcher stopped below seq: nothing will
+// apply the event, so it must not be certified.
 func (e *entry) waitApplied(ctx context.Context, seq int64) error {
 	for {
 		e.appliedMu.Lock()
-		if !e.watching || e.applied >= seq {
+		if e.applied >= seq {
 			e.appliedMu.Unlock()
 			return nil
+		}
+		if !e.watching {
+			e.appliedMu.Unlock()
+			return fmt.Errorf("the watcher stopped at event %d, before %d", e.applied, seq)
 		}
 		if e.appliedCh == nil {
 			e.appliedCh = make(chan struct{})
@@ -594,6 +615,12 @@ func (h *Host) watch(e *entry) {
 				if testAfterGapCursor != nil {
 					testAfterGapCursor(e.s)
 				}
+				// The skipped events never reached the turn's recovery
+				// state: say so in the record, and only then move the
+				// applied mark past them.
+				e.mu.Lock()
+				e.rec.Incomplete = true
+				e.mu.Unlock()
 				h.account(e)
 				h.saved(e)
 				e.markApplied(cursor)

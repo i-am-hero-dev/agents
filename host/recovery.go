@@ -87,6 +87,7 @@ func (e *entry) track(ev Event) (save, lost bool) {
 				r.SelfCheck = "" // a person's message: a turn of its own
 				r.Turn++
 				r.Attempts = 0
+				r.Incomplete = false // this turn's state is observed from its start
 			}
 		}
 		r.Active, r.UserStop, r.Intervention, r.Failed = true, false, "", ""
@@ -210,6 +211,9 @@ func (h *Host) recover(e *entry, why string) {
 	var msg string
 	var kind EventKind
 	switch {
+	case r.Incomplete:
+		r.Intervention = why + ": recovery state incomplete (events were skipped)"
+		kind = agent.EventIntervention
 	case len(r.Blockers) > 0:
 		b := r.Blockers[0]
 		r.Intervention = fmt.Sprintf("%s while the turn waited for a decision on %s (%s); its request is closed, a retry asks again", why, b.Tool, b.ID)
@@ -405,7 +409,10 @@ func (h *Host) reattach(e *entry) {
 				h.recover(e, "the kept agent could not be taken over again")
 			}
 		case !took && ctx.Err() == nil:
-			h.recover(e, "the kept agent is gone")
+			// The replay the take-over appended must be applied first.
+			if h.settledAfterTakeOver(e) {
+				h.recover(e, "the kept agent is gone")
+			}
 		}
 	}()
 }
