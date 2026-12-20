@@ -338,20 +338,33 @@ func (e Engine) WaitContainer(ctx context.Context, id, condition string) (int, e
 // ListContainers returns the ids of containers (running or not) carrying all
 // the given labels.
 func (e Engine) ListContainers(ctx context.Context, labels map[string]string) ([]string, error) {
+	out, err := e.containers(ctx, labels)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(out))
+	for _, c := range out {
+		ids = append(ids, c.ID)
+	}
+	return ids, nil
+}
+
+type containerSummary struct {
+	ID    string `json:"Id"`
+	State string
+}
+
+func (e Engine) containers(ctx context.Context, labels map[string]string) ([]containerSummary, error) {
 	var f []string
 	for k, v := range labels {
 		f = append(f, k+"="+v)
 	}
 	filters, _ := json.Marshal(map[string][]string{"label": f})
-	var out []struct{ Id string } //nolint:revive // Engine API field name
+	var out []containerSummary
 	if err := e.do(ctx, http.MethodGet, "/containers/json", url.Values{"all": {"1"}, "filters": {string(filters)}}, nil, &out); err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(out))
-	for _, c := range out {
-		ids = append(ids, c.Id)
-	}
-	return ids, nil
+	return out, nil
 }
 
 // Attach opens the container's stdio stream (before start, so no output is

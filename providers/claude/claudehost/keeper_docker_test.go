@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/i-am-hero-dev/agents/providers/claude/client"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -17,7 +19,7 @@ import (
 )
 
 func TestKeeperDockerHostKilledMidTurn(t *testing.T) {
-	for _, end := range []string{"Stop", "Remove"} {
+	for _, end := range []string{"Stop", "Remove", "ExitedStop", "ExitedRemove", "ExitedRestart"} {
 		t.Run(end, func(t *testing.T) { dockerRecovery(t, end) })
 	}
 }
@@ -70,13 +72,38 @@ func dockerRecovery(t *testing.T, end string) {
 	})
 	finish(t, hs)
 	require.Equal(t, before, inspect())
+	var previous string
+	if strings.HasPrefix(end, "Exited") {
+		agents, err := e.ListContainers(ctx, map[string]string{"cag.sandbox": "kept-" + id, "cag.role": "agent"})
+		require.NoError(t, err)
+		require.Len(t, agents, 1)
+		previous = agents[0]
+		require.NoError(t, e.KillContainer(ctx, previous, "KILL"))
+		// Wait for the keeper to finish its journal and leave before reopening.
+		require.Eventually(t, func() bool {
+			sockets, err := filepath.Glob(filepath.Join(hs.KeeperDir, "*", "sock"))
+			return err == nil && len(sockets) == 0
+		}, 10*time.Second, 50*time.Millisecond)
+	}
 	h := hs.open(t)
 	defer h.Shutdown(ctx)
-	if end == "Stop" {
+	if strings.HasSuffix(end, "Stop") {
 		session, err := h.Get(id)
 		require.NoError(t, err)
 		require.NoError(t, session.Stop(ctx))
 	} else {
+		if end == "ExitedRestart" {
+			session, err := h.Get(id)
+			require.NoError(t, err)
+			require.NoError(t, session.Reacquire(ctx))
+			after := inspect()
+			require.NotContains(t, after, previous)
+			for _, line := range strings.Split(strings.TrimSpace(before), "\n") {
+				if !strings.Contains(line, previous) {
+					require.Contains(t, after, line)
+				}
+			}
+		}
 		require.NoError(t, h.Remove(id))
 	}
 	ids, err := e.KeptContainers(ctx, id)

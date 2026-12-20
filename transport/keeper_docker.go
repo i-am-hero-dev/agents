@@ -3,6 +3,8 @@ package transport
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,6 +64,37 @@ func (e Engine) RemoveKeptSandbox(ctx context.Context, sessionID string) error {
 	return e.removeSandbox(ctx, keptName(sessionID))
 }
 
+// RemoveIdleKeptSandbox cleans up after an offline agent exit. The caller
+// holds the session writer lock. A detached agent may still be running.
+func (e Engine) RemoveIdleKeptSandbox(ctx context.Context, sessionID string) error {
+	active, err := e.pruneExitedAgents(ctx, keptName(sessionID))
+	if err != nil || active {
+		return err
+	}
+	return e.RemoveKeptSandbox(ctx, sessionID)
+}
+
+// pruneExitedAgents retains the gateway and network across processes and
+// reports whether any agent remains. Delete without force so an agent
+// restarted between list and delete cannot be killed.
+func (e Engine) pruneExitedAgents(ctx context.Context, name string) (bool, error) {
+	agents, err := e.containers(ctx, map[string]string{labelSandbox: name, labelRole: "agent"})
+	if err != nil {
+		return false, err
+	}
+	active := false
+	for _, agent := range agents {
+		if agent.State != "exited" && agent.State != "dead" {
+			active = true
+			continue
+		}
+		if err := e.do(ctx, http.MethodDelete, "/containers/"+agent.ID, url.Values{"v": {"1"}}, nil, nil); err != nil && !IsNotFound(err) {
+			return false, fmt.Errorf("remove exited agent: %w", err)
+		}
+	}
+	return active, nil
+}
+
 // Resolve existing ancestors even when the keeper has yet to create its directory.
 func canonicalPath(path string) (string, error) {
 	p, err := filepath.Abs(path)
@@ -116,6 +149,12 @@ func (d DockerSandbox) keptCommand(ctx context.Context, dir string, args []strin
 	}
 	cli, err := exec.LookPath("docker")
 	if err != nil {
+		return nil, err
+	}
+	if _, err := d.spec(); err != nil {
+		return nil, err
+	}
+	if _, err := d.Engine.pruneExitedAgents(ctx, d.Sandbox.Name); err != nil {
 		return nil, err
 	}
 	id, err := d.createAgent(ctx, args, opt)

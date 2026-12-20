@@ -512,14 +512,26 @@ func (s *Session) stop(ctx context.Context, why string) error {
 // leave the new controller's sandbox alone.
 func (s *Session) cleanupSandbox(c *Client) error {
 	d, ok := s.cfg.Transport.(transport.DockerSandbox)
-	if !ok || s.cfg.Keeper == nil || c == nil {
-		return nil
-	}
-	if p, ok := c.proc.(interface{ AgentRuns() bool }); ok && p.AgentRuns() {
+	if !ok || s.cfg.Keeper == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if c == nil {
+		// TakeOver releases the lock when it finds only completed journals.
+		// Reacquire it before looking for resources left by that process.
+		if s.cfg.LockDir != "" && s.lock == nil {
+			lock, err := LockSession(s.cfg.LockDir, s.cfg.ID, s.cfg.Holder)
+			if err != nil {
+				return err
+			}
+			defer lock.Unlock()
+		}
+		return d.Engine.RemoveIdleKeptSandbox(ctx, s.cfg.ID)
+	}
+	if p, ok := c.proc.(interface{ AgentRuns() bool }); ok && p.AgentRuns() {
+		return nil
+	}
 	return d.Down(ctx)
 }
 
