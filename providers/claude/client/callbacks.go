@@ -244,7 +244,7 @@ func (c *Client) handleControl(line []byte, seq int64, show bool) {
 	}
 
 	if req.Request.Subtype == "hook_callback" && req.Request.CallbackID == goalHookID && c.cfg.goal != nil {
-		c.answerGoalHook(req.RequestID)
+		c.answerGoalHook(req.RequestID, req.Request.Input)
 		return
 	}
 	pe, isPerm := permissionEventOf(req)

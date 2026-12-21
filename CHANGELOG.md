@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- A session can have a goal: `Host.SetGoal` stores a numbered version and starts no agent and no turn. `Spec.Goal` and the new `goal` event tell which version the agent has and whether it came by the system prompt or as live guidance. Providers opt in with the optional `agent.Goals` interface and the capabilities `GoalAtLaunch` and `GoalLive`; for others `Host.SetGoal` returns `ErrUnsupported`. Codex sessions take no goal.
-- Claude sessions support both. A launch or resume adds the goal to the configured system prompt; it needs claude 2.1.257 or later, because it passes `--system-prompt-snapshot off` (without it a resumed conversation keeps its first system prompt). A running agent gets a new goal with the next message that begins a turn. In an `Opener`, pass `Spec.Goal` on as `client.SessionConfig.Goal`.
+- A session can have a goal: `Host.SetGoal` stores a numbered version and starts no agent and no turn. `Spec.Goal` and the new `goal` event tell which version the agent has and whether it came by the system prompt or as live guidance. Providers opt in with the optional `agent.Goals` interface and the capabilities `GoalAtLaunch` and `GoalLive`; for others `Host.SetGoal` returns `ErrUnsupported`. Codex sessions take no goal. A goal counts as applied once the agent has it, not when it is sent.
+- Claude sessions support both. A launch or resume adds the goal to the configured system prompt; it needs claude 2.1.257 or later, because it passes `--system-prompt-snapshot off` (without it a resumed conversation keeps its first system prompt). A running agent gets a new goal with the next message that begins a turn, and again with the one after it if that message was blocked, interrupted or ended in an API error before the agent answered. In an `Opener`, pass `Spec.Goal` on as `client.SessionConfig.Goal`.
 
 ### Changed
 - `claudehost` sessions register a `UserPromptSubmit` hook, which delivers the goal.

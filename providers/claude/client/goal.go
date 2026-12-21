@@ -2,6 +2,9 @@ package client
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -30,12 +33,51 @@ import (
 // numbered (hook_1, ...), so it never shifts theirs.
 const goalHookID = "goal"
 
-// Notes journaled (never sent to the agent) with the two writes that apply a
-// goal, so a later host reads from the journal what the agent has.
+// Notes journaled (never sent to the agent) with the two writes that offer a
+// goal, so a later host reads from the journal what the agent was offered:
+// "goal-launch:<version>" and "goal-live:<version>:<promptKey>".
 const (
 	goalLaunchNote = "goal-launch:"
 	goalLiveNote   = "goal-live:"
 )
+
+// goalOffer is what one process was offered and has not shown to have yet.
+// Writing a goal proves nothing: the process can end before it answers
+// initialize, and another hook can block the message the guidance came with.
+// So a goal counts as applied when the CLI's own output shows it:
+//
+//   - launch: initialize is answered with success;
+//   - guidance: the CLI echoes the message (it echoes no blocked one), and
+//     then the main agent answers in that turn. An echo of another message
+//     is no proof: /compact asks no hook, so it can follow a blocked one.
+//
+// Without the proof the goal stays pending and is offered again.
+type goalOffer struct {
+	mu       sync.Mutex
+	launch   int64  // version in the launch flags
+	launchID string // request id of the initialize that has to succeed
+	live     int64  // version of the guidance
+	prompt   string // promptKey of the message it came with
+	taken    bool   // that message was echoed
+}
+
+func (o *goalOffer) offerLaunch(v int64, requestID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.launch, o.launchID = v, requestID
+}
+
+func (o *goalOffer) offerLive(v int64, prompt string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.live, o.prompt, o.taken = v, prompt, false
+}
+
+// promptKey names a message in a note without repeating its text.
+func promptKey(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:8])
+}
 
 // goalKeeper holds a Session's goal across its processes.
 type goalKeeper struct {
@@ -139,7 +181,7 @@ func withGoal(cfg Config, g agent.Goal) Config {
 
 // answerGoalHook answers the CLI's UserPromptSubmit hook: with the goal when
 // the agent does not have the newest one and the message begins a turn.
-func (c *Client) answerGoalHook(requestID string) {
+func (c *Client) answerGoalHook(requestID string, input json.RawMessage) {
 	c.turnMu.Lock()
 	inTurn := c.open
 	c.turnMu.Unlock()
@@ -148,52 +190,98 @@ func (c *Client) answerGoalHook(requestID string) {
 		c.writeControlSuccess(requestID, nil)
 		return
 	}
-	v := st.Desired.Version
-	err := c.writeLineNote(outgoingControlResponse{
-		Type: "control_response",
-		Response: map[string]any{
-			"subtype":    "success",
-			"request_id": requestID,
-			"response": map[string]any{"hookSpecificOutput": map[string]any{
-				"hookEventName":     "UserPromptSubmit",
-				"additionalContext": goalGuidance(st.Desired),
-			}},
-		},
-	}, goalLiveNote+strconv.FormatInt(v, 10))
-	if err == nil && !c.kept { // a kept process: from the journal (goalNote)
-		c.goalApplied(agent.GoalApplied{Version: v, Method: agent.GoalByGuidance}, 0, true)
+	var in struct {
+		Prompt string `json:"prompt"`
 	}
+	_ = json.Unmarshal(input, &in) // no prompt: never confirmed, offered again
+	v, prompt := st.Desired.Version, promptKey(in.Prompt)
+	if !c.kept { // a kept process: from the journal (goalNote)
+		// Before the write: the echo may come before it returns.
+		c.offer.offerLive(v, prompt)
+	}
+	c.writeControlSuccessNote(requestID, map[string]any{"hookSpecificOutput": map[string]any{
+		"hookEventName":     "UserPromptSubmit",
+		"additionalContext": goalGuidance(st.Desired),
+	}}, goalLiveNote+strconv.FormatInt(v, 10)+":"+prompt)
 }
 
-// goalNote applies a journaled goal note (see goalLaunchNote).
-func (c *Client) goalNote(note string, seq int64, emit bool) {
-	if c.cfg.goal == nil {
-		return
-	}
-	method := agent.GoalBySystemPrompt
-	s, ok := strings.CutPrefix(note, goalLaunchNote)
-	if !ok {
-		method = agent.GoalByGuidance
-		if s, ok = strings.CutPrefix(note, goalLiveNote); !ok {
-			return
+// goalNote reads a journaled goal note (see goalLaunchNote); requestID is
+// that of the line it came with.
+func (c *Client) goalNote(note, requestID string) {
+	if s, ok := strings.CutPrefix(note, goalLaunchNote); ok {
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+			c.offer.offerLaunch(v, requestID)
+		}
+	} else if s, ok := strings.CutPrefix(note, goalLiveNote); ok {
+		s, prompt, _ := strings.Cut(s, ":")
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+			c.offer.offerLive(v, prompt)
 		}
 	}
-	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-		c.goalApplied(agent.GoalApplied{Version: v, Method: method}, seq, emit)
-	}
 }
 
-func (c *Client) goalApplied(a agent.GoalApplied, seq int64, emit bool) {
+// goalStarted reads the answer to a control request: initialize answered
+// with success means that the process runs with its launch flags. It returns
+// the goal that is applied now, nil for none.
+func (c *Client) goalStarted(line []byte) *agent.GoalApplied {
+	if c.cfg.goal == nil {
+		return nil
+	}
+	var resp controlResponse
+	if json.Unmarshal(line, &resp) != nil {
+		return nil
+	}
+	o := &c.offer
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.launch == 0 || resp.Response.RequestID != o.launchID {
+		return nil
+	}
+	a := agent.GoalApplied{Version: o.launch, Method: agent.GoalBySystemPrompt}
+	o.launch = 0
+	if resp.Response.Subtype != "success" {
+		return nil
+	}
 	c.cfg.goal.apply(a)
-	if emit {
-		c.enqueue(Event{Kind: EventGoal, Goal: &a, Seq: seq})
-	}
+	return &a
 }
 
-// goalLine watches the CLI's output for a compaction.
-func (c *Client) goalLine(ev *claudecli.StreamEvent) {
-	if c.cfg.goal != nil && ev.Type == "system" && ev.Subtype == "compact_boundary" {
+// goalLine watches the CLI's output for the proof that guidance arrived (see
+// goalOffer), which it returns, and for a compaction.
+func (c *Client) goalLine(ev *claudecli.StreamEvent) *agent.GoalApplied {
+	if c.cfg.goal == nil {
+		return nil
+	}
+	o := &c.offer
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	switch {
+	case ev.Type == "system" && ev.Subtype == "compact_boundary":
+		o.live = 0
 		c.cfg.goal.compacted()
+	case ev.Type == "user" && ev.IsReplay:
+		if o.taken = o.live > 0 && promptKey(userText(ev)) == o.prompt; !o.taken {
+			o.live = 0
+		}
+	case ev.IsResult():
+		o.live = 0
+	case o.live > 0 && o.taken && ev.IsAssistant() && !ev.IsSubagent():
+		// "<synthetic>": the CLI's own words, such as an API error.
+		if m := ev.AssistantMessage(); m == nil || m.Model == "<synthetic>" {
+			return nil
+		}
+		a := agent.GoalApplied{Version: o.live, Method: agent.GoalByGuidance}
+		o.live = 0
+		c.cfg.goal.apply(a)
+		return &a
+	}
+	return nil
+}
+
+// goalEvent queues EventGoal, after the event of the line that proved it.
+func (c *Client) goalEvent(a *agent.GoalApplied, seq int64, emit bool) {
+	if a != nil && emit {
+		c.enqueue(Event{Kind: EventGoal, Goal: a, Seq: seq})
 	}
 }
 

@@ -37,7 +37,9 @@ const (
 	// EventStopped: a Session is stopping its process on purpose (Text:
 	// "idle", "stop", "release" or "close"); EventExited follows.
 	EventStopped EventKind = "stopped"
-	// EventGoal: the agent was given a goal version (Goal).
+	// EventGoal: the agent has a goal version (Goal): it started with it,
+	// or it answered a message that came with it. In a kept process it has
+	// the Seq of the line that showed it, after that line's own event.
 	EventGoal EventKind = "goal"
 	// EventExited: the claude process ended (Err is its exit error, nil on a
 	// clean exit). It is the last event of a Client.

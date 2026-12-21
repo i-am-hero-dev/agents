@@ -40,8 +40,9 @@ const (
 	GoalByGuidance GoalMethod = "live_guidance"
 )
 
-// GoalApplied is the version an agent process was last given, and how. The
-// zero value: none.
+// GoalApplied is the version an agent process is known to have, and how it
+// came. A goal only written to the agent is not applied yet: it may refuse to
+// start, or refuse the message. The zero value: none.
 type GoalApplied struct {
 	Version int64      `json:"version,omitempty"`
 	Method  GoalMethod `json:"method,omitempty"`
@@ -84,7 +85,8 @@ type Goals interface {
 	// or a turn. The agent gets the newest version (versions in between are
 	// skipped) at its next start (GoalAtLaunch), or, while it runs, with the
 	// next message that begins a turn (GoalLive): a running turn, also one
-	// that waits for an approval, ends first. EventGoal reports it.
+	// that waits for an approval, ends first. EventGoal reports it
+	// once the agent has it; until then it stays pending and is given again.
 	SetGoal(ctx context.Context, g Goal) error
 	// Goal is the desired and the applied goal.
 	Goal() GoalState

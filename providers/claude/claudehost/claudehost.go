@@ -81,6 +81,11 @@ type proc struct {
 	model  string        // of its last assistant message, for TurnResult.Model
 	cost   float64       // its total_cost_usd so far
 	exited chan struct{} // closed once its EventExited went through emit
+	// seq is the last journal line events were made from, parts how many: a
+	// goal's event comes from the same line as the text that proved it, and
+	// two events may not share a Source.
+	seq   int64
+	parts int
 }
 
 // Open creates the session; the claude process starts on the first Send or
@@ -395,9 +400,13 @@ func (s *Session) emit(e client.Event) {
 			s.approvals.DropOpened() // nobody is left to ask
 		}
 	}
-	for i, he := range Convert(e) {
+	if e.Seq != p.seq {
+		p.seq, p.parts = e.Seq, 0
+	}
+	for _, he := range Convert(e) {
 		if e.Seq > 0 {
-			he.Source = &agent.Source{Keeper: e.Keeper, Seq: e.Seq, Part: i}
+			he.Source = &agent.Source{Keeper: e.Keeper, Seq: e.Seq, Part: p.parts}
+			p.parts++
 		}
 		if he.Kind == agent.EventTurnEnd && he.Turn != nil {
 			he.Turn.Model = p.model // the model that wrote this turn's last reply

@@ -327,6 +327,28 @@ func TestCostPerProcess(t *testing.T) {
 	}
 }
 
+// A goal event comes from the journal line of the text that proved it: the two
+// have different Sources, or a consumer would drop the goal as a repeat.
+func TestKeptGoalHasItsOwnSource(t *testing.T) {
+	s := &Session{kept: true, log: agent.NewEventLog(0, 0)}
+	line := claudecli.ParseStreamLine([]byte(`{"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}`))
+	for _, seq := range []int64{7, 9} {
+		s.emit(client.Event{Kind: client.EventStream, Seq: seq, Keeper: "k", Stream: line})
+		s.emit(client.Event{Kind: client.EventGoal, Seq: seq, Keeper: "k", Goal: &agent.GoalApplied{Version: 2, Method: agent.GoalByGuidance}})
+	}
+	evs, _ := s.log.Since(0)
+	seen := map[agent.Source]bool{}
+	for _, e := range evs {
+		if e.Source == nil || seen[*e.Source] {
+			t.Fatalf("%s shares its source %+v", e.Kind, e.Source)
+		}
+		seen[*e.Source] = true
+	}
+	if last := evs[len(evs)-1]; last.Kind != agent.EventGoal || last.Source.Seq != 9 || last.Source.Part == 0 {
+		t.Fatalf("the last event: %s %+v", last.Kind, last.Source)
+	}
+}
+
 // A kept session's approval read from the journal as settled history is
 // published but cannot be answered; a pending one can.
 func TestKeptSettledApprovalNotAnswerable(t *testing.T) {

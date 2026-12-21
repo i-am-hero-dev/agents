@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/internal/fakeapi"
+	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
+	"github.com/i-am-hero-dev/agents/transport"
 )
 
 // These tests run the real claude against the fake API and read what the CLI
@@ -319,6 +322,192 @@ func TestGoal_KeeperTakeOver(t *testing.T) {
 		if e.Kind == EventGoal && (e.Seq == 0 || e.Keeper == "") {
 			t.Fatalf("a goal event without its journal line: %+v", e)
 		}
+	}
+}
+
+// blockRejected is a caller's own hook that blocks a message with "rejectme".
+func blockRejected() map[string][]HookMatcher {
+	return map[string][]HookMatcher{"UserPromptSubmit": {{Callbacks: []HookCallback{
+		func(_ context.Context, in json.RawMessage, _ string) (json.RawMessage, error) {
+			if strings.Contains(string(in), "rejectme") {
+				return json.RawMessage(`{"decision":"block","reason":"not this one"}`), nil
+			}
+			return json.RawMessage(`{}`), nil
+		},
+	}}}}
+}
+
+// Guidance that came with a message another hook blocked never reached the
+// agent: the goal stays pending, reports nothing, and comes with the next
+// message that is allowed. The same behind a keeper, where a later host reads
+// it from the journal.
+func TestGoal_BlockedMessage(t *testing.T) {
+	for _, kept := range []bool{false, true} {
+		t.Run(map[bool]string{false: "own process", true: "keeper"}[kept], func(t *testing.T) {
+			r := newGoalRig(t)
+			var log keptLog
+			cfg := SessionConfig{
+				Config: Config{Model: "haiku", WorkDir: t.TempDir(), Env: r.env, OnEvent: log.add, Hooks: blockRejected()},
+				ID:     NewSessionID(), Goal: &agent.GoalState{},
+			}
+			if kept {
+				k := keptBase(t)
+				cfg.Keeper = &k
+			}
+			open := func(st agent.GoalState) *Session {
+				t.Helper()
+				cfg.Goal = &st
+				s, err := OpenSession(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			s := open(agent.GoalState{})
+			defer func() { _ = s.Close() }()
+			r.query(s, "hello")
+			r.set(s, goalV(1, "GOAL-ONE"))
+			n := r.count()
+			if err := s.Send(context.Background(), "rejectme"); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(1500 * time.Millisecond)
+			if r.count() != n {
+				t.Fatal("the message was not blocked")
+			}
+			wantApplied(t, s, agent.GoalApplied{})
+			if kept {
+				if err := s.Detach(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				s = open(agent.GoalState{Desired: goalV(1, "GOAL-ONE")})
+				if ok, err := s.TakeOver(context.Background()); !ok || err != nil {
+					t.Fatalf("take over: %v %v", ok, err)
+				}
+				wantApplied(t, s, agent.GoalApplied{})
+			}
+			// Send, not Query: Query waits for the echo of every message
+			// before its own, and a blocked one has none.
+			if err := s.Send(context.Background(), "after"); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(20 * time.Second); s.Goal().Pending() && time.Now().Before(end); {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if q := r.last(); !q.Has("after") || !q.Has("GOAL-ONE") {
+				t.Fatal("the next allowed message came without the goal")
+			}
+			wantApplied(t, s, byGuidance(1))
+			goals := 0
+			for _, e := range log.all() {
+				if e.Kind == EventGoal {
+					goals++
+				}
+			}
+			if goals != 1 {
+				t.Fatalf("%d goal events, want 1", goals)
+			}
+		})
+	}
+}
+
+// A process that ends before it answers initialize never had the goal of its
+// launch flags; the next launch gives it.
+func TestGoal_FailedLaunch(t *testing.T) {
+	for _, kept := range []bool{false, true} {
+		t.Run(map[bool]string{false: "own process", true: "keeper"}[kept], func(t *testing.T) {
+			r := newGoalRig(t)
+			var log keptLog
+			first := filepath.Join(t.TempDir(), "first")
+			cfg := SessionConfig{
+				Config: Config{
+					Model: "haiku", WorkDir: t.TempDir(), Env: r.env, OnEvent: log.add,
+					Binary: scriptClient(t, "if [ ! -e '"+first+"' ]; then : > '"+first+"'; read line; exit 1; fi\nexec claude \"$@\"\n"),
+				},
+				ID: NewSessionID(), Goal: &agent.GoalState{Desired: goalV(1, "GOAL-ONE")},
+			}
+			if kept {
+				k := keptBase(t)
+				cfg.Transport = transport.Local{Binary: cfg.Binary}
+				cfg.Keeper = &k
+			}
+			s, err := OpenSession(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Send(context.Background(), "hello"); err == nil {
+				t.Fatal("the launch did not fail")
+			}
+			wantApplied(t, s, agent.GoalApplied{})
+			for _, e := range log.all() {
+				if e.Kind == EventGoal {
+					t.Fatalf("a goal event from a process that never started: %+v", e.Goal)
+				}
+			}
+			if q := r.query(s, "again"); !strings.Contains(q.System, "GOAL-ONE") {
+				t.Fatal("the next launch came without the goal")
+			}
+			wantApplied(t, s, byPrompt(1))
+		})
+	}
+}
+
+// What proves that an offered goal arrived, line by line.
+func TestGoalOffer(t *testing.T) {
+	echo := func(text string) string {
+		return `{"type":"user","isReplay":true,"message":{"role":"user","content":"` + text + `"}}`
+	}
+	const (
+		answer    = `{"type":"assistant","message":{"model":"m","content":[]}}`
+		synthetic = `{"type":"assistant","message":{"model":"<synthetic>","content":[]}}`
+		subagent  = `{"type":"assistant","parent_tool_use_id":"t1","message":{"model":"m","content":[]}}`
+		result    = `{"type":"result"}`
+		compact   = `{"type":"system","subtype":"compact_boundary"}`
+	)
+	for name, tc := range map[string]struct {
+		lines []string
+		want  int64
+	}{
+		"answered":                 {[]string{echo("hi"), answer}, 2},
+		"no echo":                  {[]string{answer}, 0},
+		"echo of another message":  {[]string{echo("/compact"), answer}, 0},
+		"API error":                {[]string{echo("hi"), synthetic, result, answer}, 0},
+		"only a sub-agent spoke":   {[]string{echo("hi"), subagent}, 0},
+		"interrupted":              {[]string{echo("hi"), result, answer}, 0},
+		"compacted before":         {[]string{echo("hi"), compact, answer}, 0},
+		"synthetic then the model": {[]string{echo("hi"), synthetic, answer}, 2},
+	} {
+		c := &Client{cfg: Config{goal: &goalKeeper{}}}
+		c.goalNote(goalLiveNote+"2:"+promptKey("hi"), "")
+		for _, l := range tc.lines {
+			c.goalLine(claudecli.ParseStreamLine([]byte(l)))
+		}
+		if got := c.cfg.goal.get().Applied.Version; got != tc.want {
+			t.Errorf("%s: applied %d, want %d", name, got, tc.want)
+		}
+	}
+
+	response := func(id, subtype string) []byte {
+		return []byte(`{"type":"control_response","response":{"subtype":"` + subtype + `","request_id":"` + id + `"}}`)
+	}
+	c := &Client{cfg: Config{goal: &goalKeeper{}}}
+	if c.goalStarted(response("req-1", "success")) != nil {
+		t.Error("a goal without an offer")
+	}
+	c.goalNote(goalLaunchNote+"3", "req-1")
+	if c.goalStarted([]byte("{")) != nil || c.goalStarted(response("req-2", "success")) != nil {
+		t.Error("another request's answer started the goal")
+	}
+	if a := c.goalStarted(response("req-1", "success")); a == nil || *a != byPrompt(3) {
+		t.Errorf("applied %+v", a)
+	}
+	c.goalNote(goalLaunchNote+"4", "req-5")
+	if c.goalStarted(response("req-5", "error")) != nil || c.goalStarted(response("req-5", "success")) != nil {
+		t.Error("a refused initialize started the goal")
+	}
+	if (&Client{}).goalStarted(nil) != nil {
+		t.Error("a client without goals")
 	}
 }
 

@@ -98,6 +98,9 @@ func (c *Client) sendControl(ctx context.Context, subtype string, extra map[stri
 	note := ""
 	if subtype == "initialize" && c.cfg.goalLaunch > 0 {
 		note = goalLaunchNote + strconv.FormatInt(c.cfg.goalLaunch, 10)
+		if !c.kept { // a kept process: from the journal (goalNote)
+			c.offer.offerLaunch(c.cfg.goalLaunch, id)
+		}
 	}
 	if err := c.writeLineNote(controlRequest{Type: "control_request", RequestID: id, Request: body}, note); err != nil {
 		c.pendingMu.Lock()

@@ -50,7 +50,7 @@ const (
 	// started, made progress or ended (Task). A turn can end while tasks
 	// run; the session stays busy until they end.
 	EventTask EventKind = "task"
-	// EventGoal: the agent was given a version of the session's goal (Goal).
+	// EventGoal: the agent has a version of the session's goal (Goal).
 	EventGoal EventKind = "goal"
 	// EventOther: a provider line with no neutral kind; see Raw.
 	EventOther EventKind = "other"

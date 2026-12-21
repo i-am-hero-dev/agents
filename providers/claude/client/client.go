@@ -41,7 +41,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/internal/cliout"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
@@ -215,6 +214,8 @@ type Turn struct {
 // Query calls — turns are sequential — but Interrupt and Close may be called
 // from other goroutines.
 type Client struct {
+	offer goalOffer // the goal this process was offered (goal.go)
+
 	cfg        Config
 	proc       transport.Process
 	stdin      io.WriteCloser
@@ -438,9 +439,6 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("initialize control protocol: %w", err)
 		}
 	}
-	if cfg.goalLaunch > 0 && !c.kept { // a kept process: from the journal (goalNote)
-		c.goalApplied(agent.GoalApplied{Version: cfg.goalLaunch, Method: agent.GoalBySystemPrompt}, 0, true)
-	}
 
 	return c, nil
 }
@@ -567,6 +565,7 @@ func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
 
 	switch probe.Type {
 	case "control_response":
+		c.goalEvent(c.goalStarted(cp), seq, emit)
 		c.routeControlResponse(cp)
 		return
 	case "control_cancel_request":
@@ -581,7 +580,7 @@ func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
 		return
 	}
 	if ev := claudecli.ParseStreamLine(cp); ev != nil {
-		c.goalLine(ev)
+		goal := c.goalLine(ev)
 		if c.cfg.onRead != nil && emit {
 			c.cfg.onRead(ev)
 		}
@@ -594,6 +593,7 @@ func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
 				c.enqueue(e)
 			}
 		}
+		c.goalEvent(goal, seq, emit)
 	}
 }
 
@@ -884,9 +884,10 @@ func (c *Client) settle(st *keptState, id string, outcome PermissionEvent, seq i
 // earlier host's interrupt is noted.
 func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string, st *keptState) {
 	var p struct {
-		UUID    string `json:"uuid"`
-		Type    string `json:"type"`
-		Request struct {
+		UUID      string `json:"uuid"`
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
 			Subtype string `json:"subtype"`
 		} `json:"request"`
 		Response struct {
@@ -902,7 +903,9 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string
 	if json.Unmarshal(line, &p) != nil {
 		return
 	}
-	c.goalNote(note, seq, emit)
+	if note != "" {
+		c.goalNote(note, p.RequestID)
+	}
 	switch p.Type {
 	case "control_response":
 		out := PermissionEvent{Outcome: "error", Message: p.Response.Error}

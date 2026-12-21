@@ -28,13 +28,8 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send(ctx, "hello"); err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
+		must(t, s.Send(ctx, "hello"))
 		evs := until(t, ch, agent.EventTurnEnd)
 		wantInOrder(t, evs, agent.EventStarted, agent.EventSent, agent.EventAccepted, agent.EventText, agent.EventTurnEnd)
 		checkSeqs(t, evs)
@@ -71,10 +66,7 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 
 		// A UI that reconnects from the middle gets the rest, in order.
 		mid := evs[len(evs)/2].Seq
-		ch2, err := s.Events(ctx, mid)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ch2 := follow(ctx, t, s, mid)
 		if e := next(t, ch2); e.Seq != mid+1 {
 			t.Fatalf("reconnect from %d got %d", mid, e.Seq)
 		}
@@ -88,17 +80,12 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
 		if err := s.Approve(ctx, "no-such-id", agent.Decision{Allow: true}); !errors.Is(err, agent.ErrUnknownApproval) {
 			t.Fatalf("Approve(unknown) = %v", err)
 		}
 		for _, allow := range []bool{true, false} {
-			if err := s.Send(ctx, "tool Bash echo hi"); err != nil {
-				t.Fatal(err)
-			}
+			must(t, s.Send(ctx, "tool Bash echo hi"))
 			evs := until(t, ch, agent.EventApproval)
 			a := evs[len(evs)-1].Approval
 			if a == nil || a.ID == "" || a.Tool != "Bash" {
@@ -110,9 +97,7 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 			if st := s.State(); st != agent.StateBusy {
 				t.Errorf("state while waiting = %s", st)
 			}
-			if err := s.Approve(ctx, a.ID, agent.Decision{Allow: allow, Message: "not now"}); err != nil {
-				t.Fatal(err)
-			}
+			must(t, s.Approve(ctx, a.ID, agent.Decision{Allow: allow, Message: "not now"}))
 			if err := s.Approve(ctx, a.ID, agent.Decision{Allow: true}); !errors.Is(err, agent.ErrUnknownApproval) {
 				t.Fatalf("second Approve = %v", err)
 			}
@@ -161,13 +146,8 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		if !s.Capabilities().Images {
 			t.Skip("session does not take images")
 		}
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.SendParts(ctx, []agent.Part{{Text: "what is this"}, {Image: &agent.Image{MediaType: "image/png", Data: PNG}}}); err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
+		must(t, s.SendParts(ctx, []agent.Part{{Text: "what is this"}, {Image: &agent.Image{MediaType: "image/png", Data: PNG}}}))
 		until(t, ch, agent.EventTurnEnd)
 	})
 
@@ -179,36 +159,21 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send(ctx, "hello"); err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
+		must(t, s.Send(ctx, "hello"))
 		until(t, ch, agent.EventTurnEnd)
-		if err := s.SetModel(ctx, "sonnet"); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.SetPermissionMode(ctx, "acceptEdits"); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.SetModel(ctx, "sonnet"))
+		must(t, s.SetPermissionMode(ctx, "acceptEdits"))
 		if err := s.SetPermissionMode(ctx, "no-such-mode"); err == nil {
 			t.Fatal("an unknown permission mode was accepted")
 		}
-		if err := s.Send(ctx, "after the change"); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Send(ctx, "after the change"))
 		evs := until(t, ch, agent.EventTurnEnd)
 		if m := evs[len(evs)-1].Turn.Model; !strings.Contains(m, "sonnet") {
 			t.Fatalf("turn model after SetModel(sonnet) = %q", m)
 		}
-		if err := s.Compact(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send(ctx, "after compact"); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Compact(ctx))
+		must(t, s.Send(ctx, "after compact"))
 		until(t, ch, agent.EventTurnEnd)
 	})
 
@@ -225,18 +190,13 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
 		// quiet sets goals and checks that the session did nothing.
 		quiet := func(state agent.State, vs ...int64) {
 			t.Helper()
 			last, applied := s.Log().Last(), g.Goal().Applied
 			for _, v := range vs {
-				if err := g.SetGoal(ctx, agent.Goal{Version: v, Text: "stay on the task"}); err != nil {
-					t.Fatal(err)
-				}
+				must(t, g.SetGoal(ctx, agent.Goal{Version: v, Text: "stay on the task"}))
 			}
 			time.Sleep(200 * time.Millisecond)
 			st := g.Goal()
@@ -247,9 +207,7 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		// turn runs one and checks what its agent was given.
 		turn := func(want agent.GoalApplied) {
 			t.Helper()
-			if err := s.Send(ctx, "hello"); err != nil {
-				t.Fatal(err)
-			}
+			must(t, s.Send(ctx, "hello"))
 			var got []agent.GoalApplied
 			for _, e := range until(t, ch, agent.EventTurnEnd) {
 				if e.Kind == agent.EventGoal {
@@ -275,9 +233,7 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		if c.GoalAtLaunch {
 			quiet(agent.StateLive, 4)
-			if err := s.Stop(ctx); err != nil {
-				t.Fatal(err)
-			}
+			must(t, s.Stop(ctx))
 			until(t, ch, agent.EventExited)
 			turn(agent.GoalApplied{Version: 4, Method: agent.GoalBySystemPrompt})
 		}
@@ -294,23 +250,14 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send(ctx, "hello"); err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
+		must(t, s.Send(ctx, "hello"))
 		until(t, ch, agent.EventTurnEnd)
-		if err := s.Stop(ctx); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Stop(ctx))
 		evs := until(t, ch, agent.EventExited)
 		wantInOrder(t, evs, agent.EventStopped, agent.EventExited)
 		waitState(t, s, agent.StateIdle)
-		if err := s.Send(ctx, "again"); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Send(ctx, "again"))
 		evs = until(t, ch, agent.EventTurnEnd)
 		wantInOrder(t, evs, agent.EventStarted, agent.EventSent, agent.EventText, agent.EventTurnEnd)
 	})
@@ -323,18 +270,13 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
 		if err := s.StopTask(ctx, "no-such-task"); err != nil {
 			t.Fatalf("StopTask before start = %v", err)
 		}
 		// The agent starts a task that runs until it is stopped; the turn
 		// ends while it runs, and the session stays busy.
-		if err := s.Send(ctx, "start a background task"); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Send(ctx, "start a background task"))
 		var started *agent.Task
 		evs := allowUntil(t, s, ch, func(e agent.Event) bool {
 			if e.Kind == agent.EventTask && started == nil {
@@ -357,9 +299,7 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 
 		// StopTask ends it; the agent may then take a turn of its own.
-		if err := s.StopTask(ctx, started.ID); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.StopTask(ctx, started.ID))
 		evs = allowUntil(t, s, ch, func(e agent.Event) bool {
 			return e.Kind == agent.EventTask && e.Task.ID == started.ID && e.Task.Status != agent.TaskRunning
 		})
@@ -371,25 +311,17 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 			t.Fatalf("Tasks after StopTask = %+v", ts)
 		}
 		// Skip the agent's own turn, if it took one.
-		if ch, err = s.Events(ctx, s.Log().Last()); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send(ctx, "hello"); err != nil {
-			t.Fatal(err)
-		}
+		ch = follow(ctx, t, s, s.Log().Last())
+		must(t, s.Send(ctx, "hello"))
 		allowUntil(t, s, ch, func(e agent.Event) bool { return e.Kind == agent.EventTurnEnd })
 		waitState(t, s, agent.StateLive)
 
 		// Stop with a task running does not wait for it.
-		if err := s.Send(ctx, "start a background task"); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Send(ctx, "start a background task"))
 		allowUntil(t, s, ch, func(e agent.Event) bool { return e.Kind == agent.EventTurnEnd })
 		waitFor(t, "a task runs", func() bool { return len(s.Tasks()) == 1 })
 		t0 := time.Now()
-		if err := s.Stop(ctx); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Stop(ctx))
 		if d := time.Since(t0); d > 10*time.Second {
 			t.Fatalf("Stop with a task running took %v", d)
 		}
@@ -407,38 +339,42 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		ch, err := s.Events(ctx, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Send(ctx, "hello"); err != nil {
-			t.Fatal(err)
-		}
+		ch := follow(ctx, t, s, 0)
+		must(t, s.Send(ctx, "hello"))
 		until(t, ch, agent.EventTurnEnd)
-		if err := s.Release(ctx); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Release(ctx))
 		evs := until(t, ch, agent.EventExited)
 		wantInOrder(t, evs, agent.EventStopped, agent.EventExited)
 		if st := s.State(); st != agent.StateReleased {
 			t.Fatalf("state after Release = %s", st)
 		}
-		if err := s.Reacquire(ctx); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Reacquire(ctx))
 		until(t, ch, agent.EventStarted)
 		if st := s.State(); st != agent.StateLive {
 			t.Fatalf("state after Reacquire = %s", st)
 		}
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
+		must(t, s.Close())
 		if st := s.State(); st != agent.StateClosed {
 			t.Fatalf("state after Close = %s", st)
 		}
 		for range ch { // the follower ends once the log is closed
 		}
 	})
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// follow is the session's events after seq.
+func follow(ctx context.Context, t *testing.T, s agent.Session, after int64) <-chan agent.Event {
+	t.Helper()
+	ch, err := s.Events(ctx, after)
+	must(t, err)
+	return ch
 }
 
 func next(t *testing.T, ch <-chan agent.Event) agent.Event {
@@ -542,9 +478,7 @@ func allowUntil(t *testing.T, s agent.Session, ch <-chan agent.Event, done func(
 		e := next(t, ch)
 		evs = append(evs, e)
 		if e.Kind == agent.EventApproval {
-			if err := s.Approve(context.Background(), e.Approval.ID, agent.Decision{Allow: true}); err != nil {
-				t.Fatal(err)
-			}
+			must(t, s.Approve(context.Background(), e.Approval.ID, agent.Decision{Allow: true}))
 		}
 		if done(e) {
 			return evs
