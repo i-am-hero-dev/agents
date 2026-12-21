@@ -15,3 +15,13 @@ func TestGatewayPublicOnlyChangesTheGatewayConfig(t *testing.T) {
 		t.Error("publicOnlyEnv")
 	}
 }
+
+func TestPinUpstreamChangesGatewayConfig(t *testing.T) {
+	s := Sandbox{Name: "x"}
+	d := DockerSandbox{GatewayPublicOnly: true, Routes: []GatewayRoute{AnthropicRoute("fixture")}}
+	before := d.gatewayCfg(s)
+	d.Routes[0].PinUpstream = true
+	if before == d.gatewayCfg(s) {
+		t.Fatal("gateway reused after changing route pinning")
+	}
+}

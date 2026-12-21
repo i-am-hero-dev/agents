@@ -34,10 +34,14 @@ const RoutePrefix = "/r/"
 // Route forwards /r/<Name>/<rest> to Upstream/<rest>, setting Header to
 // Value (any copy the client sent is dropped first).
 type Route struct {
-	Name     string // [a-z0-9-]+, e.g. "anthropic"
-	Upstream string // https URL, e.g. "https://api.anthropic.com"
-	Header   string // e.g. "x-api-key" or "Authorization"
-	Value    string // the secret, e.g. "sk-ant-…" or "Bearer …"
+	// PinUpstream resolves this trusted route once at startup and dials
+	// that IP directly, even for a private endpoint under PublicOnly.
+	// Never enable this for an upstream supplied by the sandbox.
+	PinUpstream bool   `json:"pinUpstream,omitempty"`
+	Name        string // [a-z0-9-]+, e.g. "anthropic"
+	Upstream    string // https URL, e.g. "https://api.anthropic.com"
+	Header      string // e.g. "x-api-key" or "Authorization"
+	Value       string // the secret, e.g. "sk-ant-…" or "Bearer …"
 }
 
 // Config is what a gateway lets through.
@@ -52,16 +56,11 @@ type Config struct {
 	// DialTimeout bounds each upstream connect (default 10s).
 	DialTimeout time.Duration
 
-	// PublicOnly refuses to connect to any address that is not on the public
-	// internet (loopback, private, link-local, CGNAT, reserved...). The check
-	// runs on the address actually dialled, after name resolution, for route
-	// upstreams and CONNECT tunnels alike, so a host name that is made to
-	// resolve to an internal address after it was configured (DNS rebinding)
-	// gets nowhere. TCP forwards are not affected: their targets are the
-	// caller's own. Route upstreams are reached directly, never through
-	// HTTP_PROXY / HTTPS_PROXY, because a proxy would receive the dial and hide
-	// the target's address from the check. Off by default, because the
-	// upstream may be a local service.
+	// PublicOnly checks the resolved address at connect time for all
+	// CONNECT tunnels and routes without PinUpstream. Private, loopback,
+	// link-local and reserved addresses are refused. Pinned routes use
+	// their startup address. All routes bypass environment proxies in
+	// this mode. TCP forwards are unaffected. Off by default.
 	PublicOnly bool
 }
 
@@ -81,6 +80,10 @@ var ErrConfig = errors.New("gateway config")
 
 // New validates cfg and builds a Gateway.
 func New(cfg Config) (*Gateway, error) {
+	return newGateway(cfg, net.DefaultResolver.LookupNetIP)
+}
+
+func newGateway(cfg Config, lookup lookupIP) (*Gateway, error) {
 	m, err := newMatcher(cfg.Allow)
 	if err != nil {
 		return nil, err
@@ -110,7 +113,14 @@ func New(cfg Config) (*Gateway, error) {
 		if r.Header == "" || r.Value == "" {
 			return nil, fmt.Errorf("%w: route %q needs a header and a value", ErrConfig, r.Name)
 		}
-		g.routes[r.Name] = newRouteProxy(r, up, g.dialer, cfg.PublicOnly)
+		dial := g.dialer.DialContext
+		if r.PinUpstream {
+			dial, err = pinnedDial(up, g.dial, lookup)
+			if err != nil {
+				return nil, fmt.Errorf("%w: pin route %q: %w", ErrConfig, r.Name, err)
+			}
+		}
+		g.routes[r.Name] = newRouteProxy(r, up, dial, cfg.PublicOnly || r.PinUpstream)
 	}
 	return g, nil
 }
@@ -132,7 +142,7 @@ func routeName(s string) bool {
 // net/http reads only once.
 var routeProxyFunc = http.ProxyFromEnvironment
 
-func newRouteProxy(r Route, up *url.URL, dialer *net.Dialer, publicOnly bool) *httputil.ReverseProxy {
+func newRouteProxy(r Route, up *url.URL, dial dialFunc, publicOnly bool) *httputil.ReverseProxy {
 	proxy := routeProxyFunc
 	if publicOnly {
 		// Through a proxy the dialer connects to the proxy, so its address check
@@ -148,11 +158,10 @@ func newRouteProxy(r Route, up *url.URL, dialer *net.Dialer, publicOnly bool) *h
 		// Flush every write: model streams and MCP (streamable HTTP / SSE)
 		// replies must reach the agent as they come, not when a buffer fills.
 		FlushInterval: -1,
-		// Its own transport, so the dial goes through the gateway's dialer
-		// (and its public-only check) and not http.DefaultTransport's.
+		// Each route owns its transport and connection pool.
 		Transport: &http.Transport{
 			Proxy:                 proxy,
-			DialContext:           dialer.DialContext,
+			DialContext:           dial,
 			ForceAttemptHTTP2:     true,
 			TLSHandshakeTimeout:   10 * time.Second,
 			IdleConnTimeout:       90 * time.Second,

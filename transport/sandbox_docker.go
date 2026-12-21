@@ -18,10 +18,13 @@ import (
 // gateway package): /r/<Name>/… → Upstream/…, with Header set to Value. The
 // value stays in the gateway container; the agent container never sees it.
 type GatewayRoute struct {
-	Name     string `json:"name"`
-	Upstream string `json:"upstream"`
-	Header   string `json:"header"`
-	Value    string `json:"value"`
+	// PinUpstream fixes a trusted route to one startup IP and permits a
+	// private destination for this route only, even with GatewayPublicOnly.
+	PinUpstream bool   `json:"pinUpstream,omitempty"`
+	Name        string `json:"name"`
+	Upstream    string `json:"upstream"`
+	Header      string `json:"header"`
+	Value       string `json:"value"`
 }
 
 // AnthropicRoute is the route for the Anthropic API with an API key. With it,
@@ -68,7 +71,7 @@ type DockerSandbox struct {
 	// SANDBOX_FWD_<NAME>. The agent's network still has no other route.
 	Forwards []TCPForward
 	// GatewayPublicOnly makes the gateway refuse to connect to addresses that
-	// are not public, checked at connect time (DNS rebinding). Off by default:
+	// are not public, except explicitly pinned routes. Off by default:
 	// an upstream may be a local service.
 	GatewayPublicOnly bool
 	// GatewayImage runs the gateway (build it from gateway/Dockerfile).

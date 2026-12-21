@@ -52,13 +52,11 @@ func config(log *slog.Logger) (string, gateway.Config, error) {
 		}
 	}
 	if raw := os.Getenv("GATEWAY_ROUTES"); raw != "" && raw != "null" {
-		var routes []struct{ Name, Upstream, Header, Value string }
+		var routes []gateway.Route
 		if err := json.Unmarshal([]byte(raw), &routes); err != nil {
 			return "", cfg, err
 		}
-		for _, r := range routes {
-			cfg.Routes = append(cfg.Routes, gateway.Route(r))
-		}
+		cfg.Routes = routes
 	}
 	return addr, cfg, nil
 }
