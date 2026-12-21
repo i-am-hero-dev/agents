@@ -71,7 +71,7 @@ func main() {
 		IdleAfter: *idle,
 		Open: func(spec host.Spec) (agent.Session, error) {
 			return claudehost.Open(claudehost.Config{SessionConfig: client.SessionConfig{
-				ID: spec.ID, Existing: spec.Existing,
+				ID: spec.ID, Existing: spec.Existing, Goal: spec.Goal,
 				Config: client.Config{Model: spec.Model, PermissionMode: spec.PermissionMode, WorkDir: spec.WorkDir},
 			}})
 		},

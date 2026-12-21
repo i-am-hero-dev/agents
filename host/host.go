@@ -52,6 +52,11 @@ type Spec struct {
 	// has SpentMark). The Opener passes it on (claudehost Config.Counted) so
 	// a result replayed after a restart is not counted twice.
 	Counted map[string]int64 `json:"counted,omitempty"`
+	// Goal is the session's goal: Desired to give it one at Create, later
+	// what Host.SetGoal set and what the agent has. The Opener passes it on
+	// (claudehost: SessionConfig.Goal) so a reopened session still knows
+	// what its agent has.
+	Goal *agent.GoalState `json:"goal,omitempty"`
 }
 
 // Opener opens a session from its Spec without starting the agent (the
@@ -249,6 +254,9 @@ func New(cfg Config) (*Host, error) {
 				h.loadErrs = append(h.loadErrs, fmt.Errorf("host: reopen %s: %w", rec.Spec.ID, err))
 				continue
 			}
+			if err := adoptGoal(s, rec.Spec); err != nil {
+				h.loadErrs = append(h.loadErrs, fmt.Errorf("host: goal of %s: %w", rec.Spec.ID, err))
+			}
 			s.Log().ResumeAt(rec.NextSeq)
 			kept := rec.Kept && s.Capabilities().Keep
 			if kept {
@@ -395,6 +403,7 @@ func (h *Host) saveWith(e *entry, pending []Approval) error {
 			spec.Counted = counted
 		}
 	}
+	spec.Goal = goalOf(e.s, spec.Goal)
 	if pending == nil {
 		pending = e.s.Pending()
 	}
@@ -655,7 +664,7 @@ func (h *Host) observe(e *entry, ev Event) {
 		if first {
 			h.saved(e)
 		}
-	case EventApproval, EventApprovalDone, EventTurnEnd, EventExited:
+	case EventApproval, EventApprovalDone, EventTurnEnd, EventExited, agent.EventGoal:
 		if ev.Kind == EventTurnEnd {
 			h.account(e)
 			h.wantTrim() // a session may be idle now: make room
@@ -751,6 +760,11 @@ func (h *Host) Create(spec Spec) (Session, error) {
 		undo()
 		return nil, err
 	}
+	if err := adoptGoal(s, spec); err != nil {
+		_ = s.Close()
+		undo()
+		return nil, err
+	}
 	spec.ID = s.ID()
 	now := time.Now()
 	h.mu.Lock()
@@ -811,6 +825,7 @@ func (h *Host) List() []Info {
 		e.mu.Lock()
 		spec := e.spec
 		e.mu.Unlock()
+		spec.Goal = goalOf(e.s, spec.Goal)
 		spent := e.spent()
 		out = append(out, Info{
 			SpentUSD: spent,

@@ -65,6 +65,9 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 		if !c.Release {
 			unsupported("Release", s.Release(ctx))
 		}
+		if g, ok := s.(agent.Goals); !c.GoalAtLaunch && !c.GoalLive && ok {
+			unsupported("SetGoal", g.SetGoal(ctx, agent.Goal{Version: 1, Text: "x"}))
+		}
 
 		// A UI that reconnects from the middle gets the rest, in order.
 		mid := evs[len(evs)/2].Seq
@@ -207,6 +210,80 @@ func Run(t *testing.T, open func(t *testing.T) agent.Session) {
 			t.Fatal(err)
 		}
 		until(t, ch, agent.EventTurnEnd)
+	})
+
+	t.Run("goal", func(t *testing.T) {
+		s := open(t)
+		defer s.Close()
+		c := s.Capabilities()
+		if !c.GoalAtLaunch && !c.GoalLive {
+			t.Skip("session does not advertise the required capabilities")
+		}
+		g, ok := s.(agent.Goals)
+		if !ok {
+			t.Fatal("a goal capability claimed, but the session does not implement agent.Goals")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		ch, err := s.Events(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// quiet sets goals and checks that the session did nothing.
+		quiet := func(state agent.State, vs ...int64) {
+			t.Helper()
+			last, applied := s.Log().Last(), g.Goal().Applied
+			for _, v := range vs {
+				if err := g.SetGoal(ctx, agent.Goal{Version: v, Text: "stay on the task"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+			st := g.Goal()
+			if s.State() != state || s.Log().Last() != last || st.Applied != applied || !st.Pending() || st.Desired.Version != vs[len(vs)-1] {
+				t.Fatalf("after SetGoal: state %s, %d new events, goal %+v", s.State(), s.Log().Last()-last, st)
+			}
+		}
+		// turn runs one and checks what its agent was given.
+		turn := func(want agent.GoalApplied) {
+			t.Helper()
+			if err := s.Send(ctx, "hello"); err != nil {
+				t.Fatal(err)
+			}
+			var got []agent.GoalApplied
+			for _, e := range until(t, ch, agent.EventTurnEnd) {
+				if e.Kind == agent.EventGoal {
+					got = append(got, *e.Goal)
+				}
+			}
+			if len(got) != 1 || got[0] != want || g.Goal().Applied != want {
+				t.Fatalf("goal events %+v, state %+v, want one %+v", got, g.Goal(), want)
+			}
+			waitState(t, s, agent.StateLive)
+		}
+		if c.GoalAtLaunch {
+			quiet(agent.StateIdle, 1)
+			turn(agent.GoalApplied{Version: 1, Method: agent.GoalBySystemPrompt})
+		}
+		if c.GoalLive {
+			if !c.GoalAtLaunch {
+				quiet(agent.StateIdle, 2, 3)
+			} else {
+				quiet(agent.StateLive, 2, 3) // only the newest is applied
+			}
+			turn(agent.GoalApplied{Version: 3, Method: agent.GoalByGuidance})
+		}
+		if c.GoalAtLaunch {
+			quiet(agent.StateLive, 4)
+			if err := s.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			until(t, ch, agent.EventExited)
+			turn(agent.GoalApplied{Version: 4, Method: agent.GoalBySystemPrompt})
+		}
+		if err := g.SetGoal(ctx, agent.Goal{Version: 2, Text: "old"}); !errors.Is(err, agent.ErrStaleGoal) {
+			t.Fatalf("an older version: %v", err)
+		}
 	})
 
 	t.Run("stop keeps the session", func(t *testing.T) {

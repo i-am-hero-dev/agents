@@ -44,6 +44,12 @@ type Capabilities struct {
 	// DurableCommandIDs: Commands deduplicates IDs for the lifetime of
 	// the named keeper, including across host restarts.
 	DurableCommandIDs bool `json:"durable_command_ids,omitempty"`
+	// GoalAtLaunch: every start of the agent, also one that resumes the
+	// conversation, has the session's goal in its system prompt. GoalLive: a
+	// running agent gets a new goal next to the next message that begins a
+	// turn. With either, the session implements Goals.
+	GoalAtLaunch bool `json:"goal_at_launch,omitempty"`
+	GoalLive     bool `json:"goal_live,omitempty"`
 }
 
 // Keeper is implemented by sessions whose agent outlives the host

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/providers/claude/sessions"
@@ -68,6 +69,13 @@ type SessionConfig struct {
 	// after the commit moved past them. Nil: events count as handled once
 	// delivered, and a journal is retired once this Session delivered it.
 	Committed func() (keeperID string, seq int64)
+
+	// Goal, when set, lets the session take a goal (Session.SetGoal) and is
+	// the one it starts with: the zero GoalState for none yet, or what
+	// Session.Goal said before the host restarted. It adds a
+	// UserPromptSubmit hook to every process. A launch with a goal needs
+	// claude 2.1.257 or later.
+	Goal *agent.GoalState
 }
 
 // Session is a long-lived conversation that a host keeps open across many
@@ -120,6 +128,12 @@ func OpenSession(cfg SessionConfig) (*Session, error) {
 	}
 	if cfg.Holder == "" {
 		cfg.Holder = fmt.Sprintf("agents pid %d", os.Getpid())
+	}
+	if cfg.Goal != nil {
+		var err error
+		if cfg.goal, err = newGoalKeeper(*cfg.Goal); err != nil {
+			return nil, err
+		}
 	}
 	s := &Session{cfg: cfg, onEvent: cfg.OnEvent}
 	s.hasTranscript.Store(cfg.Existing)
@@ -256,6 +270,9 @@ func (s *Session) ensure(ctx context.Context) (*Client, error) {
 		kp.Dir = dir
 		kp.Inner = cfg.Transport
 		cfg.Transport = kp
+	}
+	if cfg.goal != nil {
+		cfg = withGoal(cfg, cfg.goal.get().Desired)
 	}
 	resumed := s.hasTranscript.Load()
 	if resumed {

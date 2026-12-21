@@ -46,7 +46,8 @@ type Session struct {
 	crashed  bool         // Crash runs: turns end with no further event
 	running  int          // turns not yet ended
 	tasks    []agent.Task // background tasks running
-	Messages []string     // what was sent, in order (read under Lock)
+	goal     agent.GoalState
+	Messages []string // what was sent, in order (read under Lock)
 }
 
 // New returns an idle fake session.
@@ -84,6 +85,7 @@ func (s *Session) Capabilities() agent.Capabilities {
 		Resume: true, Images: true, FileRefs: true, Steer: true,
 		SetModel: true, SetPermissionMode: true, Compact: true,
 		Approvals: true, Tasks: true, Release: true, Cost: true,
+		GoalAtLaunch: true, GoalLive: true,
 	}
 }
 func (s *Session) Log() *agent.EventLog      { return s.log }
@@ -120,7 +122,32 @@ func (s *Session) start() error {
 	}
 	s.state = agent.StateLive
 	s.log.Append(agent.Event{Kind: agent.EventStarted})
+	s.applyGoal(agent.GoalBySystemPrompt)
 	return nil
+}
+
+// applyGoal gives the fake agent a goal it does not have yet. Callers hold mu.
+func (s *Session) applyGoal(by agent.GoalMethod) {
+	if !s.goal.Pending() {
+		return
+	}
+	s.goal.Applied = agent.GoalApplied{Version: s.goal.Desired.Version, Method: by}
+	a := s.goal.Applied
+	s.log.Append(agent.Event{Kind: agent.EventGoal, Goal: &a})
+}
+
+// SetGoal stores the goal; the next start, or the next message that begins
+// a turn, gives it to the fake agent.
+func (s *Session) SetGoal(_ context.Context, g agent.Goal) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.goal.Set(g)
+}
+
+func (s *Session) Goal() agent.GoalState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.goal
 }
 
 func (s *Session) Send(ctx context.Context, text string) error {
@@ -176,6 +203,9 @@ func (s *Session) send(ctx context.Context, text string) error {
 	steer := s.state == agent.StateBusy
 	s.Messages = append(s.Messages, text)
 	s.log.Append(agent.Event{Kind: agent.EventSent, Text: text, Steer: steer})
+	if !steer {
+		s.applyGoal(agent.GoalByGuidance)
+	}
 	s.state = agent.StateBusy
 	s.running++
 	if s.turnCtx == nil {
@@ -453,7 +483,10 @@ func (s *Session) Close() error {
 	return nil
 }
 
-var _ agent.Session = (*Session)(nil)
+var (
+	_ agent.Session = (*Session)(nil)
+	_ agent.Goals   = (*Session)(nil)
+)
 
 func (s *Session) isCrashed() bool {
 	s.mu.Lock()

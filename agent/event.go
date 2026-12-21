@@ -50,6 +50,8 @@ const (
 	// started, made progress or ended (Task). A turn can end while tasks
 	// run; the session stays busy until they end.
 	EventTask EventKind = "task"
+	// EventGoal: the agent was given a version of the session's goal (Goal).
+	EventGoal EventKind = "goal"
 	// EventOther: a provider line with no neutral kind; see Raw.
 	EventOther EventKind = "other"
 )
@@ -68,6 +70,8 @@ type Event struct {
 	Approval *Approval   `json:"approval,omitempty"`
 	Turn     *TurnResult `json:"turn,omitempty"`
 	Task     *Task       `json:"task,omitempty"`
+	// Goal is set on EventGoal: the version and how it was given.
+	Goal *GoalApplied `json:"goal,omitempty"`
 	// Agent is set on events that come from a sub-agent (text, tool calls):
 	// which one. Nil for the main agent.
 	Agent *AgentRef `json:"agent,omitempty"`

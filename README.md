@@ -264,7 +264,7 @@ h, _ := host.New(host.Config{
     Budget: budget.New(5), // USD for the whole host
     Open: func(spec host.Spec) (agent.Session, error) {
         return claudehost.Open(claudehost.Config{SessionConfig: client.SessionConfig{
-            ID: spec.ID, Existing: spec.Existing,
+            ID: spec.ID, Existing: spec.Existing, Goal: spec.Goal,
             Config: client.Config{Model: spec.Model, WorkDir: spec.WorkDir},
         }})
     },
@@ -285,6 +285,11 @@ Sub-agents show up as `agent.EventTask` events (started, progress, ended with a
 status and a summary), their text and tool calls carry `Event.Agent`, and their
 approvals `Approval.AgentID`. While one runs the session is busy, so eviction
 leaves it alone; `h.StopTask(ctx, id, taskID)` stops one, `Stop` stops them all.
+
+`h.SetGoal(ctx, id, agent.Goal{Version: 2, Text: "..."})` gives a session a goal that
+survives restarts and compaction. It starts no turn: the agent gets it in its system prompt at
+the next launch, or with the next message if it is running. `Info.Spec.Goal` has the
+version you set and the one the agent has.
 
 Approvals open when the host stops are closed as cancelled on the next start,
 never allowed. `transport.CapabilitiesOf` tells whether a transport can resume a

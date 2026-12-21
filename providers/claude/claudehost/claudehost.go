@@ -72,7 +72,10 @@ type Session struct {
 	counted map[string]int64 // per keeper: seq of the last result counted (from Config.Counted, then this host)
 }
 
-var _ agent.Session = (*Session)(nil)
+var (
+	_ agent.Session = (*Session)(nil)
+	_ agent.Goals   = (*Session)(nil)
+)
 
 type proc struct {
 	model  string        // of its last assistant message, for TurnResult.Model
@@ -100,6 +103,9 @@ func Open(cfg Config) (*Session, error) {
 	}
 	if sc.ApprovalTimeout == 0 {
 		sc.ApprovalTimeout = client.NoTimeout
+	}
+	if sc.Goal == nil {
+		sc.Goal = &agent.GoalState{}
 	}
 	counted := map[string]int64{}
 	for k, v := range cfg.Counted {
@@ -131,6 +137,7 @@ func (s *Session) Capabilities() agent.Capabilities {
 		SetModel: true, SetPermissionMode: true, Compact: true,
 		Approvals: true, Tasks: true, Release: s.resume, Cost: true,
 		Keep: s.kept, DurableCommandIDs: s.kept,
+		GoalAtLaunch: true, GoalLive: true,
 	}
 }
 func (s *Session) Log() *agent.EventLog      { return s.log }
@@ -259,6 +266,10 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 func (s *Session) SetPermissionMode(ctx context.Context, mode string) error {
 	return s.cs.SetPermissionMode(ctx, mode)
 }
+
+// SetGoal and Goal: see agent.Goals and client.Session.SetGoal.
+func (s *Session) SetGoal(ctx context.Context, g agent.Goal) error { return s.cs.SetGoal(ctx, g) }
+func (s *Session) Goal() agent.GoalState                           { return s.cs.Goal() }
 
 func (s *Session) Compact(ctx context.Context) error { return s.started(s.cs.Compact(ctx)) }
 
@@ -451,6 +462,8 @@ func Convert(e client.Event) []agent.Event {
 		return one(agent.Event{Kind: agent.EventAccepted, Text: e.Text, Steer: e.Steer, Raw: raw(e.Stream)})
 	case client.EventStarted:
 		return one(agent.Event{Kind: agent.EventStarted, Resumed: e.Resumed})
+	case client.EventGoal:
+		return one(agent.Event{Kind: agent.EventGoal, Goal: e.Goal})
 	case client.EventStopped:
 		return one(agent.Event{Kind: agent.EventStopped, Text: e.Text})
 	case client.EventExited:

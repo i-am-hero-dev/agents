@@ -95,7 +95,11 @@ func (c *Client) sendControl(ctx context.Context, subtype string, extra map[stri
 	c.pending[id] = ch
 	c.pendingMu.Unlock()
 
-	if err := c.writeLine(controlRequest{Type: "control_request", RequestID: id, Request: body}); err != nil {
+	note := ""
+	if subtype == "initialize" && c.cfg.goalLaunch > 0 {
+		note = goalLaunchNote + strconv.FormatInt(c.cfg.goalLaunch, 10)
+	}
+	if err := c.writeLineNote(controlRequest{Type: "control_request", RequestID: id, Request: body}, note); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
@@ -198,7 +202,7 @@ func (c *Client) initRequest() map[string]any {
 // assigning a stable callback id to each callback and recording it for dispatch.
 // Returns nil when no hooks are configured.
 func (c *Client) buildHooksConfig() map[string]any {
-	if len(c.cfg.Hooks) == 0 {
+	if len(c.cfg.Hooks) == 0 && c.cfg.goal == nil {
 		return nil
 	}
 	out := map[string]any{}
@@ -230,6 +234,10 @@ func (c *Client) buildHooksConfig() map[string]any {
 			})
 		}
 		out[event] = entries
+	}
+	if c.cfg.goal != nil { // answered by answerGoalHook
+		entries, _ := out["UserPromptSubmit"].([]map[string]any)
+		out["UserPromptSubmit"] = append(entries, map[string]any{"matcher": "", "hookCallbackIds": []string{goalHookID}})
 	}
 	return out
 }

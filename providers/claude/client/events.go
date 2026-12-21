@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 )
@@ -36,6 +37,8 @@ const (
 	// EventStopped: a Session is stopping its process on purpose (Text:
 	// "idle", "stop", "release" or "close"); EventExited follows.
 	EventStopped EventKind = "stopped"
+	// EventGoal: the agent was given a goal version (Goal).
+	EventGoal EventKind = "goal"
 	// EventExited: the claude process ended (Err is its exit error, nil on a
 	// clean exit). It is the last event of a Client.
 	EventExited EventKind = "exited"
@@ -69,6 +72,8 @@ type Event struct {
 	Detached bool
 	// Permission is set on EventPermission and EventPermissionDone.
 	Permission *PermissionEvent
+	// Goal is set on EventGoal.
+	Goal *agent.GoalApplied
 	// Proc numbers the process of a Session the event came from: 1 for the
 	// first, then one more per restart; 0 outside a Session. The last events
 	// of a process that ended can arrive after its successor's EventStarted.

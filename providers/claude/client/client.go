@@ -41,6 +41,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/internal/cliout"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
@@ -139,6 +140,11 @@ type Config struct {
 	// event queue: a Session uses it to know a transcript exists even when
 	// its OnEvent lags behind.
 	onRead func(*claudecli.StreamEvent)
+
+	// goal, when set, is the Session's goal (see goal.go); goalLaunch is the
+	// version withGoal put into this process's flags.
+	goal       *goalKeeper
+	goalLaunch int64
 
 	// denyOtherTools is set by applyClientDefaults: OnAskUser without CanUseTool
 	// and without a permissive mode (bypassPermissions / SkipPermissions).
@@ -424,13 +430,16 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	// When permission/hook callbacks, inline agents, or a skills allowlist are
 	// configured, the CLI must learn about them via the initialize handshake
 	// before the first turn.
-	if cfg.routesPermissions() || len(cfg.Hooks) > 0 || len(cfg.Agents) > 0 || cfg.Skills != nil {
+	if cfg.routesPermissions() || len(cfg.Hooks) > 0 || len(cfg.Agents) > 0 || cfg.Skills != nil || cfg.goal != nil {
 		ictx, icancel := context.WithTimeout(ctx, cfg.StartTimeout)
 		defer icancel()
 		if _, err := c.Initialize(ictx); err != nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("initialize control protocol: %w", err)
 		}
+	}
+	if cfg.goalLaunch > 0 && !c.kept { // a kept process: from the journal (goalNote)
+		c.goalApplied(agent.GoalApplied{Version: cfg.goalLaunch, Method: agent.GoalBySystemPrompt}, 0, true)
 	}
 
 	return c, nil
@@ -572,6 +581,7 @@ func (c *Client) handleLine(cp []byte, seq int64, emit, control bool) {
 		return
 	}
 	if ev := claudecli.ParseStreamLine(cp); ev != nil {
+		c.goalLine(ev)
 		if c.cfg.onRead != nil && emit {
 			c.cfg.onRead(ev)
 		}
@@ -892,6 +902,7 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string
 	if json.Unmarshal(line, &p) != nil {
 		return
 	}
+	c.goalNote(note, seq, emit)
 	switch p.Type {
 	case "control_response":
 		out := PermissionEvent{Outcome: "error", Message: p.Response.Error}
