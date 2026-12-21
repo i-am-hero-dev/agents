@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-21
+
+### Added
+- Set `PinUpstream` on a trusted `gateway.Route` or `transport.GatewayRoute` to resolve its upstream once at gateway startup. The route dials the first IP directly and keeps the hostname for TLS. This permits a private endpoint under `PublicOnly`. CONNECT and other routes retain their existing checks. Rebuild the gateway image to use this option.
+
 ## [0.0.5] - 2026-12-21
 
 ### Added
@@ -56,7 +61,8 @@ First public release.
 - **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
 - `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
 
-[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.6...HEAD
+[0.0.6]: https://github.com/i-am-hero-dev/agents/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/i-am-hero-dev/agents/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/i-am-hero-dev/agents/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/i-am-hero-dev/agents/compare/v0.0.2...v0.0.3
