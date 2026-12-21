@@ -230,10 +230,11 @@ type Client struct {
 	results atomic.Int64
 
 	// Turn accounting by the CLI's echoes (--replay-user-messages), under
-	// turnMu: sent counts messages written, taken the echoes read, open is
-	// true from an echo to the next result. A CLI (or a fake) that never
-	// echoes leaves echoing false: then busy runs from a write to the next
-	// result, as before echoes were used.
+	// turnMu: sent counts messages written, taken the echoes read and the
+	// messages a hook refused (those get no echo), open is true from either
+	// to the next result. A CLI (or a fake) that never echoes leaves echoing
+	// false: then busy runs from a write to the next result, as before echoes
+	// were used.
 	sendMu    sync.Mutex // one Send at a time: write order = sequence order
 	turnMu    sync.Mutex
 	turnCond  *sync.Cond // on turnMu; signalled when announced grows
@@ -1024,12 +1025,7 @@ func (c *Client) account(ev *claudecli.StreamEvent) Event {
 	c.turnMu.Lock()
 	defer c.turnMu.Unlock()
 	if ev.Type == "user" && ev.IsReplay {
-		// The CLI can echo a message before Send has queued its EventSent;
-		// wait for that, so EventSent always comes first. (Send queues it
-		// right after the write and takes no other lock in between.)
-		for c.turnCond != nil && c.announced <= c.taken && c.taken < c.sent {
-			c.turnCond.Wait()
-		}
+		c.awaitSent()
 		// The CLI took a message: into the running turn when one is open,
 		// else as the start of a new turn.
 		steer := c.open
@@ -1045,6 +1041,15 @@ func (c *Client) account(ev *claudecli.StreamEvent) Event {
 		c.open, c.echoing = true, true
 		c.busy.Store(true)
 		return Event{Kind: EventAccepted, Stream: ev, Text: userText(ev), Steer: steer}
+	}
+	if _, refused := ev.PromptRefusal(); refused && c.taken < c.sent {
+		// A message the CLI is done with but never echoes: without counting
+		// it, everything after would wait for that echo. Its turn, if it
+		// has one, ends with a result like any other.
+		c.awaitSent()
+		c.taken++
+		c.open, c.echoing = true, true
+		c.busy.Store(true)
 	}
 	e := Event{Kind: EventStream, Stream: ev, epoch: c.results.Load(), taken: c.taken, echoing: c.echoing}
 	if t := ev.Task(); t != nil {
@@ -1086,6 +1091,15 @@ func (c *Client) account(ev *claudecli.StreamEvent) Event {
 	return e
 }
 
+// awaitSent makes EventSent come before the CLI's answer to the message: the
+// CLI can write that before Send has queued the event. (Send queues it right
+// after the write and takes no other lock in between.) Callers hold turnMu.
+func (c *Client) awaitSent() {
+	for c.turnCond != nil && c.announced <= c.taken && c.taken < c.sent {
+		c.turnCond.Wait()
+	}
+}
+
 // userText is the text of a user line's message.
 func userText(ev *claudecli.StreamEvent) string {
 	var m struct {
@@ -1116,8 +1130,47 @@ func userText(ev *claudecli.StreamEvent) string {
 type turnWaiter struct {
 	from int64 // results read when the Query started; older events are not its own
 	seq  int64 // its message's number (Client.sent), once written; under waiterMu
-	ch   chan *claudecli.StreamEvent
+	ch   chan turnLine
 	gone chan struct{} // closed when the Query returns
+
+	// Seen since the last result; under waiterMu.
+	prompt  string
+	echoed  bool                     // the CLI took a message with this prompt
+	refusal *claudecli.PromptRefusal // a hook refused some message
+}
+
+// turnLine is one stream event for a Query. refused is set on the result
+// when a hook refused the Query's own message.
+type turnLine struct {
+	ev      *claudecli.StreamEvent
+	refused *claudecli.PromptRefusal
+}
+
+// see notes whether the Query's message was taken or refused, and on a result
+// returns the refusal if it was the Query's. The CLI does not name the
+// message it refused, and in a running turn the refusal can come before the
+// echo of an earlier message; so it is the Query's when the turn ends with no
+// echo of the prompt. Callers hold waiterMu.
+func (w *turnWaiter) see(ev Event) *claudecli.PromptRefusal {
+	if ev.Kind == EventAccepted {
+		w.echoed = w.echoed || strings.TrimSpace(ev.Text) == strings.TrimSpace(w.prompt)
+		return nil
+	}
+	if ev.Kind != EventStream {
+		return nil
+	}
+	if r, ok := ev.Stream.PromptRefusal(); ok {
+		w.refusal = &r
+	}
+	if !ev.Stream.IsResult() {
+		return nil
+	}
+	refused := w.refusal
+	if w.echoed {
+		refused = nil
+	}
+	w.echoed, w.refusal = false, nil
+	return refused
 }
 
 // pump hands queued events, in order, to OnEvent and to the waiting Query,
@@ -1145,18 +1198,19 @@ func (c *Client) pump() {
 		if c.cfg.OnEvent != nil {
 			c.cfg.OnEvent(ev)
 		}
-		if ev.Kind != EventStream {
-			continue
-		}
 		c.waiterMu.Lock()
 		w := c.waiter
-		ok := w != nil && w.wants(ev)
+		var refused *claudecli.PromptRefusal
+		if w != nil {
+			refused = w.see(ev)
+		}
+		ok := w != nil && ev.Kind == EventStream && w.wants(ev)
 		c.waiterMu.Unlock()
 		if !ok {
 			continue
 		}
 		select {
-		case w.ch <- ev.Stream:
+		case w.ch <- turnLine{ev: ev.Stream, refused: refused}:
 		case <-w.gone:
 		case <-c.closing:
 		}
@@ -1164,10 +1218,10 @@ func (c *Client) pump() {
 }
 
 // wants reports whether a stream event belongs to the waiting Query's turn.
-// When the CLI echoes, that is everything read after the echo of the Query's
-// own message, so a result the CLI printed before taking the message (the end
-// of an earlier turn) is never taken for its answer. Without echoes it is
-// everything read after the Query started. Callers hold waiterMu.
+// When the CLI echoes, that is everything read after the echo (or refusal) of
+// the Query's own message, so a result the CLI printed before taking the
+// message (the end of an earlier turn) is never taken for its answer. Without
+// echoes it is everything read after the Query started. Callers hold waiterMu.
 func (w *turnWaiter) wants(ev Event) bool {
 	if ev.echoing {
 		return w.seq > 0 && ev.taken >= w.seq
@@ -1233,7 +1287,8 @@ func (c *Client) writeCommand(ctx context.Context, id string, v any, note string
 // before the process's first echo (its first system/init may then be in
 // Turn.Events). A result is never taken from a turn before the prompt's.
 // Events that arrive between Query calls are not part of any Turn; see
-// Config.OnEvent.
+// Config.OnEvent. If a UserPromptSubmit hook refuses the prompt, Query returns
+// a *claudecli.RefusedError at that result; the session can be used on.
 func (c *Client) Query(ctx context.Context, prompt string, onEvent func(claudecli.StreamEvent)) (*Turn, error) {
 	c.queryMu.Lock()
 	defer c.queryMu.Unlock()
@@ -1242,7 +1297,7 @@ func (c *Client) Query(ctx context.Context, prompt string, onEvent func(claudecl
 		return nil, fmt.Errorf("client is closed")
 	}
 
-	w := &turnWaiter{ch: make(chan *claudecli.StreamEvent), gone: make(chan struct{})}
+	w := &turnWaiter{ch: make(chan turnLine), gone: make(chan struct{}), prompt: prompt}
 	c.waiterMu.Lock()
 	w.from = c.results.Load()
 	c.waiter = w
@@ -1270,7 +1325,8 @@ func (c *Client) Query(ctx context.Context, prompt string, onEvent func(claudecl
 			return nil, ctx.Err()
 		case <-c.pumped:
 			return nil, fmt.Errorf("claude process ended before result: %w", c.exitErr())
-		case ev := <-w.ch:
+		case l := <-w.ch:
+			ev := l.ev
 			turn.Events = append(turn.Events, *ev)
 			if onEvent != nil {
 				onEvent(*ev)
@@ -1288,6 +1344,9 @@ func (c *Client) Query(ctx context.Context, prompt string, onEvent func(claudecl
 				turn.IsError = ev.IsError
 				if turn.Text == "" {
 					turn.Text = assistantTextOf(turn.Events)
+				}
+				if l.refused != nil {
+					return turn, &claudecli.RefusedError{PromptRefusal: *l.refused, SessionID: ev.SessionID}
 				}
 				return turn, nil
 			}

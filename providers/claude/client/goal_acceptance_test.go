@@ -386,15 +386,7 @@ func TestGoal_BlockedMessage(t *testing.T) {
 				}
 				wantApplied(t, s, agent.GoalApplied{})
 			}
-			// Send, not Query: Query waits for the echo of every message
-			// before its own, and a blocked one has none.
-			if err := s.Send(context.Background(), "after"); err != nil {
-				t.Fatal(err)
-			}
-			for end := time.Now().Add(20 * time.Second); s.Goal().Pending() && time.Now().Before(end); {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if q := r.last(); !q.Has("after") || !q.Has("GOAL-ONE") {
+			if q := r.query(s, "after"); !q.Has("after") || !q.Has("GOAL-ONE") {
 				t.Fatal("the next allowed message came without the goal")
 			}
 			wantApplied(t, s, byGuidance(1))

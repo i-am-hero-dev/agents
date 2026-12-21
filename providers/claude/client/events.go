@@ -99,7 +99,7 @@ type Event struct {
 
 	barrier chan struct{} // eventBarrier: closed when the pump reaches it
 	epoch   int64         // EventStream: results read before this line (see Client.results)
-	taken   int64         // EventStream: echoes read before this line
+	taken   int64         // EventStream: messages echoed or refused up to this line
 	echoing bool          // EventStream: the CLI had echoed a message before this line
 }
 
