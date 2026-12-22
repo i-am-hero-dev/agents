@@ -78,7 +78,8 @@ First public release.
 - **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
 - `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
 
-[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.7...HEAD
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.8...HEAD
+[0.0.8]: https://github.com/i-am-hero-dev/agents/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/i-am-hero-dev/agents/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/i-am-hero-dev/agents/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/i-am-hero-dev/agents/compare/v0.0.4...v0.0.5
