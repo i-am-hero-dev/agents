@@ -60,7 +60,7 @@ func childHost(raw string) int {
 		return 1
 	}
 	ch, _ := s.Events(context.Background(), 0)
-	if err := s.Send(context.Background(), "tool Bash echo kept > kept.txt"); err != nil {
+	if err := s.Send(context.Background(), "tool Bash echo kept >> kept.txt"); err != nil {
 		os.Stderr.WriteString(err.Error())
 		return 1
 	}
@@ -348,8 +348,11 @@ func scenarios(t *testing.T, change func(*Config)) {
 		}
 		must(t, s.Approve(ctx, a.Approval.ID, agent.Decision{Allow: true}))
 		until(t, ch, agent.EventTurnEnd)
-		if !exists(cfg, "kept.txt") {
-			t.Fatal("the approved tool did not run")
+		if err := s.Approve(ctx, a.Approval.ID, agent.Decision{Allow: true}); !errors.Is(err, agent.ErrUnknownApproval) {
+			t.Fatalf("the same approval again: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(cfg.WorkDir, "kept.txt")); err != nil || string(b) != "kept\n" {
+			t.Fatalf("the approved tool did not run exactly once: %q %v", b, err)
 		}
 		must(t, s.Stop(ctx)) // and the conversation resumes in a new process
 		must(t, s.Send(ctx, "again"))

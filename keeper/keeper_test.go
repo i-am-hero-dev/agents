@@ -508,11 +508,14 @@ func TestStderrIsCapped(t *testing.T) {
 func TestSlowControllerIsDropped(t *testing.T) {
 	dir, _ := start(t, func(c *Config) { c.Queue = 4 })
 	c := attach(t, dir, 0)
-	write(t, c, "b", "burst:5000")
-	time.Sleep(500 * time.Millisecond) // c reads nothing meanwhile
-	var last int64
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// The burst may drop c before the reply to this very command is sent.
+	if _, _, err := c.Write(ctx, "b", "burst:5000"); err != nil && !errors.Is(err, ErrUncertain) {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // c reads nothing meanwhile
+	var last int64
 	for {
 		r, err := c.Next(ctx)
 		if err != nil {
