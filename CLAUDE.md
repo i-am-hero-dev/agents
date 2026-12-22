@@ -70,6 +70,7 @@ go vet ./... && gofmt -l .         # lint/format gate (gofmt must print nothing)
 go test -tags integration ./...    # uses the cheap haiku model
 
 scripts/fuzz.sh 10s                # every native Fuzz* target (CI runs it non-blocking)
+scripts/licenses.sh                # third-party licences, all modules (CI and release run it)
 go test ./internal/readmetest/     # README go snippets must parse
 
 go run ./cmd/cag trace runs/ --open          # HTML trace of recordings

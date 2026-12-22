@@ -1,0 +1,4 @@
+# Dependencies scripts/licenses.sh does not accept by itself, each read by hand.
+# Tab separated: package (or its module), exact version, the licence the check
+# reports, why it is fine.
+github.com/nexus-rpc/nexus-proto-annotations	v0.1.0	Unknown	the tag has no LICENSE; the authors added MIT in 835bd8d, the only change since the tag; comes with the Temporal SDK

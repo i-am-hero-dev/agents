@@ -36,6 +36,20 @@ jobs:
         # claude CLI and credentials, which aren't available in CI.
         run: go test ./... -cover
 
+  # Third-party licences of all modules: a copyleft or unlicensed dependency
+  # must not reach a tag.
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Dependency licences
+        run: scripts/licenses.sh
+
   # Short fuzz pass over every Fuzz* target. Separate from build-test so a
   # slow or flaky fuzz run never blocks the main matrix.
   fuzz:
