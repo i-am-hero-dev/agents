@@ -496,10 +496,14 @@ func TestStderrIsCapped(t *testing.T) {
 	dir, _ := start(t, func(c *Config) { c.MaxStderr = 100 })
 	c := attach(t, dir, 0)
 	write(t, c, "s", "stderr:5000")
-	nextOut(t, c)
-	b, _ := os.ReadFile(filepath.Join(dir, fileStderr))
-	if len(b) != 100 {
-		t.Fatalf("stderr.log has %d bytes", len(b))
+	write(t, c, "x", "exit:0")
+	// The exit is recorded after all of stderr was copied; a stdout line says
+	// nothing about it.
+	for nextOut(t, c).Kind != KindExit {
+	}
+	b, err := os.ReadFile(filepath.Join(dir, fileStderr))
+	if err != nil || len(b) != 100 {
+		t.Fatalf("stderr.log has %d bytes: %v", len(b), err)
 	}
 }
 
