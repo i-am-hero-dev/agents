@@ -140,7 +140,8 @@ func TestBoundedQueueAndReattach(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, _, err := c.Write(ctx, "b", "burst:100"); err != nil {
+	// The burst may fill the queue before the reply to this very command.
+	if _, _, err := c.Write(ctx, "b", "burst:100"); err != nil && !errors.Is(err, ErrUncertain) {
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond) // nothing taken meanwhile: the queue fills
