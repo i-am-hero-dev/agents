@@ -295,44 +295,60 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 		_ = k.c.Close()
 		return 0, false, ErrUncertain
 	}
-	select {
-	case m := <-ch:
-		if m.T == "ack" {
-			return m.Seq, m.Dup, nil
+	m, err := k.answer(ctx, r.ID, ch)
+	if err != nil {
+		return 0, false, err
+	}
+	if m.T == "ack" {
+		return m.Seq, m.Dup, nil
+	}
+	rec := func(err error) error {
+		if m.Seq > 0 {
+			return fmt.Errorf("%w (%w)", err, ErrRecorded)
 		}
-		rec := func(err error) error {
-			if m.Seq > 0 {
-				return fmt.Errorf("%w (%w)", err, ErrRecorded)
-			}
-			return err
-		}
-		switch m.Code {
-		case CodeBadRequest:
-			if r.Op == "lookup" {
-				return 0, false, ErrUnsupported
-			}
-			return 0, false, fmt.Errorf("keeper: %s: %s", m.Code, m.Msg)
-		case "pending":
-			return m.Seq, false, ErrPending
-		case CodeFenced:
-			return 0, false, ErrFenced
-		case CodeExited:
-			return m.Seq, false, rec(fmt.Errorf("%w: %s", ErrExited, m.Msg))
-		case CodeFailed:
-			return m.Seq, m.Dup, rec(fmt.Errorf("%w: %s", ErrFailed, m.Msg))
-		case CodeUnrecorded:
-			return m.Seq, m.Dup, fmt.Errorf("%w: %s", ErrUncertain, m.Msg)
+		return err
+	}
+	switch m.Code {
+	case CodeBadRequest:
+		if r.Op == "lookup" {
+			return 0, false, ErrUnsupported
 		}
 		return 0, false, fmt.Errorf("keeper: %s: %s", m.Code, m.Msg)
+	case "pending":
+		return m.Seq, false, ErrPending
+	case CodeFenced:
+		return 0, false, ErrFenced
+	case CodeExited:
+		return m.Seq, false, rec(fmt.Errorf("%w: %s", ErrExited, m.Msg))
+	case CodeFailed:
+		return m.Seq, m.Dup, rec(fmt.Errorf("%w: %s", ErrFailed, m.Msg))
+	case CodeUnrecorded:
+		return m.Seq, m.Dup, fmt.Errorf("%w: %s", ErrUncertain, m.Msg)
+	}
+	return 0, false, fmt.Errorf("keeper: %s: %s", m.Code, m.Msg)
+}
+
+// answer waits for the keeper's reply to a command that was sent. A reply that
+// arrived counts even when the connection or ctx ended right after it.
+func (k *Conn) answer(ctx context.Context, id string, ch <-chan message) (message, error) {
+	var err error
+	select {
+	case m := <-ch:
+		return m, nil
 	case <-k.done:
-		k.forget(r.ID)
+		err = ErrUncertain
 		if errors.Is(k.Err(), ErrFenced) {
-			return 0, false, fmt.Errorf("%w (%w)", ErrUncertain, ErrFenced)
+			err = fmt.Errorf("%w (%w)", ErrUncertain, ErrFenced)
 		}
-		return 0, false, ErrUncertain
 	case <-ctx.Done():
-		k.forget(r.ID)
-		return 0, false, fmt.Errorf("%w: %w", ErrUncertain, ctx.Err())
+		err = fmt.Errorf("%w: %w", ErrUncertain, ctx.Err())
+	}
+	k.forget(id)
+	select {
+	case m := <-ch:
+		return m, nil
+	default:
+		return message{}, err
 	}
 }
 

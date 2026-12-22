@@ -635,6 +635,24 @@ func TestLookupAmbiguousReplies(t *testing.T) {
 	}
 }
 
+// The keeper answers and hangs up, or the caller's context ends, before the
+// caller looks: an answer that arrived is the outcome.
+func TestAnswerBeatsTheEndOfTheWait(t *testing.T) {
+	for range 100 { // select picks at random among what is ready
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		done := make(chan struct{})
+		close(done)
+		c := &Conn{waiting: map[string]chan message{}, done: done, err: ErrFenced}
+		ch := make(chan message, 1)
+		ch <- message{T: "ack", ID: "a", Seq: 7}
+		m, err := c.answer(ctx, "a", ch)
+		if err != nil || m.Seq != 7 {
+			t.Fatalf("answer: %d %v", m.Seq, err)
+		}
+	}
+}
+
 func TestLookupCancelledBeforeWrite(t *testing.T) {
 	// A controller waiting for the encoder can lose its connection or be
 	// cancelled. Neither case may leave a waiter behind.

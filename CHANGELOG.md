@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Keeper: a reply that arrives just before the connection closes, or before the context of the caller ends, is no longer dropped at random and reported as `ErrUncertain`.
+
 ## [0.0.8] - 2026-12-22
 
 ### Fixed
