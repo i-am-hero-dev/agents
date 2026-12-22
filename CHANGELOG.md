@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Claude: a message refused by a `UserPromptSubmit` hook no longer leaves the session busy and the next `Query` waiting until its context ends. If a hook refuses the prompt of the `Query` itself, `Query` returns a `*claudecli.RefusedError` with the hook's reason.
 
+### Changed
+- Release binaries of `cag` are built for macOS and Linux only. The Windows build failed, because the keeper needs Unix process groups and signals, and that stopped the whole v0.0.7 release from publishing binaries.
+
 ## [0.0.7] - 2026-12-22
 
 ### Added
