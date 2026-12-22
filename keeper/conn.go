@@ -139,17 +139,23 @@ func (k *Conn) read(dec *json.Decoder) {
 				k.wake()
 			}
 		case "ack", "err":
-			k.mu.Lock()
-			ch := k.waiting[m.ID]
-			delete(k.waiting, m.ID)
-			k.mu.Unlock()
-			if ch != nil {
-				ch <- m
-			}
+			k.dispatch(m)
 		case "fenced":
 			err = ErrFenced
 			return
 		}
+	}
+}
+
+// dispatch hands a reply to the command waiting for it. The reply is in the
+// channel before the lock is released, and so before the id can be used again.
+// The send never blocks: the channel holds one reply and gets only one.
+func (k *Conn) dispatch(m message) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if ch := k.waiting[m.ID]; ch != nil {
+		delete(k.waiting, m.ID)
+		ch <- m
 	}
 }
 
@@ -271,15 +277,15 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 	select {
 	case k.wsem <- struct{}{}:
 	case <-ctx.Done():
-		k.forget(r.ID)
+		k.forget(r.ID, ch)
 		return 0, false, fmt.Errorf("%w: %w", ErrCanceled, ctx.Err())
 	case <-k.done:
-		k.forget(r.ID)
+		k.forget(r.ID, ch)
 		return 0, false, k.Err()
 	}
 	if ctx.Err() != nil {
 		<-k.wsem
-		k.forget(r.ID)
+		k.forget(r.ID, ch)
 		return 0, false, fmt.Errorf("%w: %w", ErrCanceled, ctx.Err())
 	}
 	// Once bytes may have left, the outcome is the keeper's: a write cut by
@@ -291,7 +297,7 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 	}
 	<-k.wsem
 	if err != nil {
-		k.forget(r.ID)
+		k.forget(r.ID, ch)
 		_ = k.c.Close()
 		return 0, false, ErrUncertain
 	}
@@ -330,7 +336,7 @@ func (k *Conn) do(ctx context.Context, r request) (int64, bool, error) {
 
 // answer waits for the keeper's reply to a command that was sent. A reply that
 // arrived counts even when the connection or ctx ended right after it.
-func (k *Conn) answer(ctx context.Context, id string, ch <-chan message) (message, error) {
+func (k *Conn) answer(ctx context.Context, id string, ch chan message) (message, error) {
 	var err error
 	select {
 	case m := <-ch:
@@ -343,7 +349,7 @@ func (k *Conn) answer(ctx context.Context, id string, ch <-chan message) (messag
 	case <-ctx.Done():
 		err = fmt.Errorf("%w: %w", ErrUncertain, ctx.Err())
 	}
-	k.forget(id)
+	k.forget(id, ch)
 	select {
 	case m := <-ch:
 		return m, nil
@@ -352,9 +358,13 @@ func (k *Conn) answer(ctx context.Context, id string, ch <-chan message) (messag
 	}
 }
 
-func (k *Conn) forget(id string) {
+// forget stops waiting on ch. A later command may already use the same id; its
+// registration stays.
+func (k *Conn) forget(id string, ch chan message) {
 	k.mu.Lock()
-	delete(k.waiting, id)
+	if k.waiting[id] == ch {
+		delete(k.waiting, id)
+	}
 	k.mu.Unlock()
 }
 

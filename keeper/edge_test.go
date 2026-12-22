@@ -653,6 +653,62 @@ func TestAnswerBeatsTheEndOfTheWait(t *testing.T) {
 	}
 }
 
+// An id is free for the next command only once the reply to the previous one is
+// in its channel. The channel has no buffer here, which stops dispatch between
+// taking the waiter and delivering.
+func TestDispatchDeliversBeforeTheIDIsFree(t *testing.T) {
+	ch := make(chan message)
+	c := &Conn{waiting: map[string]chan message{"a": ch}}
+	go c.dispatch(message{T: "ack", ID: "a", Seq: 7})
+	for deadline := time.Now().Add(100 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if !c.mu.TryLock() {
+			continue
+		}
+		_, waits := c.waiting["a"]
+		c.mu.Unlock()
+		if !waits {
+			t.Fatal("the id is free, the reply is not delivered")
+		}
+	}
+	if m := <-ch; m.Seq != 7 {
+		t.Fatalf("reply: %+v", m)
+	}
+}
+
+// A command is cancelled while its reply is dispatched, and the next command
+// takes the same id before the first caller looks. Both get their reply.
+func TestCancelledCommandLeavesTheNextOneWithTheSameID(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, answered := range []bool{true, false} {
+		for range 100 { // select picks at random among what is ready
+			first, second := make(chan message, 1), make(chan message, 1)
+			c := &Conn{waiting: map[string]chan message{"a": first}, done: make(chan struct{})}
+			if answered {
+				c.dispatch(message{T: "ack", ID: "a", Seq: 7})
+			}
+			c.mu.Lock()
+			c.waiting["a"] = second
+			c.mu.Unlock()
+
+			m, err := c.answer(cancelled, "a", first)
+			if answered && (err != nil || m.Seq != 7) {
+				t.Fatalf("first command: %d %v", m.Seq, err)
+			}
+			if !answered && !errors.Is(err, ErrUncertain) {
+				t.Fatalf("first command without a reply: %v", err)
+			}
+			c.dispatch(message{T: "ack", ID: "a", Seq: 7, Dup: true})
+			ctx, stop := context.WithTimeout(context.Background(), time.Second)
+			m, err = c.answer(ctx, "a", second)
+			stop()
+			if err != nil || !m.Dup {
+				t.Fatalf("second command (first answered: %v): %+v %v", answered, m, err)
+			}
+		}
+	}
+}
+
 func TestLookupCancelledBeforeWrite(t *testing.T) {
 	// A controller waiting for the encoder can lose its connection or be
 	// cancelled. Neither case may leave a waiter behind.
