@@ -14,7 +14,7 @@ import (
 // Main runs a keeper from command-line arguments and returns the exit code,
 // for a host app's own subcommand (e.g. `myapp keep ...`):
 //
-//	-dir DIR [-tracker claude] [-workdir DIR] [-linger 10m] [-max-journal N]
+//	-dir DIR [-tracker claude|pi] [-workdir DIR] [-linger 10m] [-max-journal N]
 //	[-max-stderr N] [-sync] -- AGENT ARGV...
 //
 // The agent gets the keeper's environment. SIGTERM or SIGINT to the keeper
@@ -23,7 +23,7 @@ func Main(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("keep", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var cfg Config
-	tracker := fs.String("tracker", "", `control protocol to track ("claude" or empty)`)
+	tracker := fs.String("tracker", "", `control protocol to track ("claude", "pi" or empty)`)
 	fs.StringVar(&cfg.Dir, "dir", "", "keeper directory (created 0700, must be empty)")
 	fs.StringVar(&cfg.WorkDir, "workdir", "", "agent working directory")
 	fs.DurationVar(&cfg.Linger, "linger", 0, "keep serving this long after the agent exited (default 10m)")

@@ -80,8 +80,10 @@ agent_settled                                      aborted
 - Failure is in the last assistant message: `stopReason` is `error` with
   `errorMessage` (`401: ...`), or `aborted`. `agent_settled` does not say it.
   A 401 is not retried.
-- `message_update` holds only deltas. `message_end` has the final message,
-  with its model, token usage and cost.
+- In `message_update`, a `text_delta` holds only the new text, but `text_end`
+  repeats the whole block, and `message_end` has it once more. Take the text
+  from one of them.
+- `message_end` has the final message, with its model, token usage and cost.
 
 ## Approvals
 
@@ -121,6 +123,11 @@ export default function (pi) {
 - The RPC `bash` command bypasses the handler. A provider must not expose
   it as if it were covered.
 
+`confirm` answers only yes or no. An `input` dialog returns a string, so it
+can carry a reason or a replaced tool input; the provider uses that
+(`providers/pi/approve.ts`). Changing `event.input` in the handler changes
+what the tool runs.
+
 Other extensions can open dialogs too, so the provider has to recognise its
 own, for example by the title prefix above.
 
@@ -158,35 +165,39 @@ killed with SIGKILL while a dialog was open. Pi kept running, a new client
 reattached and read the journal from the start, answered the same dialog
 `id`, and the tool ran.
 
-Pi cannot list its open dialogs, so they have to come from the journal. The
-keeper's snapshot showed none, because it has no tracker for this protocol.
-A Pi tracker adds an `extension_ui_request` for `select`, `confirm`,
-`input` and `editor`, and removes it on an `extension_ui_response` with the
-same `id`. A dialog with a `timeout` closes inside Pi without a record; the
-approval extension must not set one.
+Pi cannot list its open dialogs, so they have to come from the journal. A
+keeper run with the `pi` tracker lists them in its snapshot: it adds an
+`extension_ui_request` for `select`, `confirm`, `input` and `editor`, and
+removes it on an `extension_ui_response` with the same `id`. A dialog with a
+`timeout` closes inside Pi without a record; the approval extension must not
+set one.
 
-## Capabilities this supports
+## What providers/pi claims
 
-| Capability | Claim | Why |
+| Capability | Claimed | Why |
 |---|---|---|
-| Resume, Release | yes | session file, one owner at a time |
+| Resume, Release | yes | session file; the provider holds a lock, one owner at a time |
 | Images | yes | `prompt.images`; the model must accept them too |
 | FileRefs | no | RPC takes no `@file` arguments (from Pi's docs) |
 | Steer | yes | same run, next turn boundary |
 | SetModel, Compact | yes | |
 | SetPermissionMode | no | Pi has no modes |
-| Approvals | only with the extension loaded | see above |
+| Approvals | yes, unless turned off | through the extension above |
 | Tasks | no | the protocol has no background tasks |
 | Cost | yes | per message; computed from the prices in Pi's model list |
-| Keep | behind the keeper | needs the Pi tracker |
-| DurableCommandIDs | behind the keeper | the keeper deduplicates; Pi does not |
-| GoalAtLaunch | yes | `--append-system-prompt`, also on resume |
-| GoalLive | not decided | no command changes the system prompt of a running session |
+| Keep | yes | the agent always runs behind a keeper |
+| DurableCommandIDs | no | possible through the keeper, not implemented |
+| GoalAtLaunch | no | possible with `--append-system-prompt`, not implemented |
+| GoalLive | no | no command changes the system prompt of a running session |
+
+`go test -tags integration -run TestReal ./providers/pi` runs the provider's
+scenarios and the host conformance suite on the installed `pi`, with a
+scripted local model.
 
 ## Not checked
 
 - A real model, and Linux.
 - Pi inside a container.
-- `select`, `input` and `editor` dialogs, and dialogs with a `timeout`.
+- `select` and `editor` dialogs, and dialogs with a `timeout`.
 - MCP servers. The approval handler should see their tools as well, but
   this was not tried.

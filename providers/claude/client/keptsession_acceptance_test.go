@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/internal/keptdir"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/transport"
 )
@@ -20,7 +21,7 @@ func keptBase(t *testing.T) transport.Keeper {
 	k.Dir = filepath.Dir(k.Dir) + "/s"
 	k.Linger = 300 * time.Millisecond
 	t.Cleanup(func() {
-		dirs, _, _ := keeperDirs(k.Dir)
+		dirs, _, _ := keptdir.List(k.Dir)
 		for _, d := range dirs {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if c, err := keeper.Attach(ctx, d, 0); err == nil {
@@ -194,7 +195,7 @@ func waitGone(t *testing.T, dir string) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_, err := transport.Reattach(ctx, dir, 1<<62)
 		cancel()
-		if err != nil && keeperGone(err) {
+		if err != nil && keptdir.Gone(err) {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)

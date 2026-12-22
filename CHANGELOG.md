@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `providers/pi`: the Pi coding agent (1.10.0) as an `agent.Session`, over its stdio RPC and always behind a keeper. Tools ask for approval through a small extension the provider loads; `docs/pi-rpc.md` has the protocol and what is not supported.
+- Keeper: the `pi` tracker, which lists the extension dialogs that wait for an answer.
+
 ### Fixed
+- Keeper: a command whose id is used again while an earlier call with that id is cancelled no longer loses its reply.
 - Keeper: a reply that arrives just before the connection closes, or before the context of the caller ends, is no longer dropped at random and reported as `ErrUncertain`.
 
 ## [0.0.8] - 2026-12-22

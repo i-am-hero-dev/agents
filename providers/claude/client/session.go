@@ -6,16 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/i-am-hero-dev/agents/agent"
-	"github.com/i-am-hero-dev/agents/keeper"
+	"github.com/i-am-hero-dev/agents/internal/keptdir"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/providers/claude/sessions"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -258,7 +254,7 @@ func (s *Session) ensure(ctx context.Context) (*Client, error) {
 			}
 			return c, err
 		}
-		dir, err := s.newKeeperDir()
+		dir, err := keptdir.Next(s.cfg.Keeper.Dir, s.cfg.Committed != nil, s.committedKeeper())
 		if err != nil {
 			if locked {
 				_ = s.lock.Unlock()
@@ -611,7 +607,7 @@ func (s *Session) takeOver(ctx context.Context) (*Client, error) {
 	if s.keptTaken {
 		return nil, nil
 	}
-	dirs, err := s.retire()
+	dirs, err := keptdir.Retire(s.cfg.Keeper.Dir, s.committedKeeper())
 	if err != nil {
 		return nil, err
 	}
@@ -646,7 +642,7 @@ func (s *Session) recover(ctx context.Context, dir string) (*Client, bool, error
 		proc = p
 	case ctx.Err() != nil:
 		return nil, false, err
-	case keeperGone(err):
+	case keptdir.Gone(err):
 		j, jerr := transport.OpenJournal(dir)
 		if jerr != nil {
 			return nil, false, jerr
@@ -694,99 +690,13 @@ func (s *Session) recover(ctx context.Context, dir string) (*Client, bool, error
 	return nil, false, nil
 }
 
-// keeperGone: nothing serves the keeper directory any more (the socket is
-// gone or refuses), or its keeper refuses for good (a broken journal; it
-// ended its agent).
-func keeperGone(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, keeper.ErrBroken)
-}
-
-// keeperDirs lists the numbered keeper directories under base, oldest
-// first.
-func keeperDirs(base string) ([]string, []int, error) {
-	ents, err := os.ReadDir(base)
-	if os.IsNotExist(err) {
-		return nil, nil, nil
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	var ns []int
-	for _, e := range ents {
-		if n, err := strconv.Atoi(e.Name()); err == nil && e.IsDir() && n > 0 {
-			ns = append(ns, n)
-		}
-	}
-	sort.Ints(ns)
-	dirs := make([]string, len(ns))
-	for i, n := range ns {
-		dirs[i] = filepath.Join(base, strconv.Itoa(n))
-	}
-	return dirs, ns, nil
-}
-
-// retire deletes the journals the consumer is done with: every keeper
-// directory older than the one Committed names (events go in order, so it
-// handled them all), and directories where no keeper ever started. It
-// returns the rest, oldest first.
-func (s *Session) retire() ([]string, error) {
-	dirs, _, err := keeperDirs(s.cfg.Keeper.Dir)
-	if err != nil {
-		return nil, err
-	}
-	from := 0
-	if s.cfg.Committed != nil {
-		if kid, _ := s.cfg.Committed(); kid != "" {
-			for i, d := range dirs {
-				if KeeperID(d) == kid {
-					from = i
-				}
-			}
-		}
-	}
-	var rest []string
-	for i, d := range dirs {
-		if i < from || KeeperID(d) == "" && i < len(dirs)-1 {
-			if err := os.RemoveAll(d); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		rest = append(rest, d)
-	}
-	return rest, nil
-}
-
-// newKeeperDir retires what it can and names the directory for a new
-// keeper: one past the newest. Without Committed, the journals this Session
-// already delivered go.
-func (s *Session) newKeeperDir() (string, error) {
-	base := s.cfg.Keeper.Dir
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return "", err
-	}
+// committedKeeper is the keeper of the consumer's last commit ("" for none).
+func (s *Session) committedKeeper() string {
 	if s.cfg.Committed == nil {
-		dirs, _, err := keeperDirs(base)
-		if err != nil {
-			return "", err
-		}
-		for _, d := range dirs {
-			if err := os.RemoveAll(d); err != nil {
-				return "", err
-			}
-		}
-	} else if _, err := s.retire(); err != nil {
-		return "", err
+		return ""
 	}
-	_, ns, err := keeperDirs(base)
-	if err != nil {
-		return "", err
-	}
-	next := 1
-	if len(ns) > 0 {
-		next = ns[len(ns)-1] + 1
-	}
-	return filepath.Join(base, strconv.Itoa(next)), nil
+	id, _ := s.cfg.Committed()
+	return id
 }
 
 // Detach leaves a kept process (SessionConfig.Keeper) running and lets go

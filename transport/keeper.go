@@ -44,7 +44,7 @@ type Keeper struct {
 	// Dir is the keeper directory for this process: missing, or empty and
 	// 0700. It stays after the agent exits; the caller removes it.
 	Dir string
-	// Tracker names the control protocol the keeper follows ("claude").
+	// Tracker names the control protocol the keeper follows ("claude" or "pi").
 	Tracker string
 	// Linger is how long the keeper serves after the agent exited (0: the
 	// keeper's default).

@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/i-am-hero-dev/agents/internal/cliout"
+	"github.com/i-am-hero-dev/agents/internal/keptdir"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/claudecli"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -1468,9 +1469,5 @@ func contentText(raw json.RawMessage) string {
 // new keeper in the same directory starts its seqs over under a new id.
 // Empty when dir holds no keeper.json.
 func KeeperID(dir string) string {
-	in, err := keeper.ReadInfo(dir)
-	if err != nil {
-		return ""
-	}
-	return fmt.Sprintf("%d-%d", in.KeeperPID, in.Started.UnixNano())
+	return keptdir.ID(dir)
 }

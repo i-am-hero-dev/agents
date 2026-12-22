@@ -249,7 +249,8 @@ c, _ := client.New(ctx, client.Config{
 ### Host: many sessions for a chat server
 
 `host` keeps many long-lived sessions in one process behind the provider-neutral
-`agent.Session` interface (`providers/claude/claudehost` adapts `client.Session`; `host/hosttest` is
+`agent.Session` interface (`providers/claude/claudehost` adapts `client.Session`; `providers/pi` drives the
+Pi coding agent, see [docs/pi-rpc.md](./docs/pi-rpc.md); `host/hosttest` is
 an in-memory fake plus the conformance suite a provider must pass). Each session
 reports `agent.Capabilities` (resume, images, model switch, approvals, sub-agents...),
 so a host decides by what a provider can do, not by its name. It caps live

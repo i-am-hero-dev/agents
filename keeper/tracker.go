@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"slices"
 )
 
 // Tracker follows the agent's control protocol to know which requests the
@@ -20,11 +21,14 @@ type Tracker interface {
 }
 
 // NewTracker returns the Tracker for a provider name: "claude" (stream-json
-// control_request / control_response) or "" (tracks nothing).
+// control_request / control_response), "pi" (extension dialogs) or "" (tracks
+// nothing).
 func NewTracker(name string) (Tracker, bool) {
 	switch name {
 	case "claude":
 		return &claudeTracker{}, true
+	case "pi":
+		return &piTracker{}, true
 	case "":
 		return nopTracker{}, true
 	}
@@ -95,5 +99,34 @@ func (t *claudeTracker) drop(id string) {
 func (t *claudeTracker) Pending() []Pending {
 	return append([]Pending(nil), t.pending...)
 }
+
+// piTracker: an extension of Pi asks with {"type":"extension_ui_request",
+// "id":...,"method":...} and, for a dialog, waits for an
+// {"type":"extension_ui_response","id":...} on stdin. The other methods
+// (notify, setStatus...) are shown and never answered.
+type piTracker struct{ pending []Pending }
+
+type piLine struct{ Type, ID, Method string }
+
+func (t *piTracker) Out(seq int64, line []byte) {
+	var p piLine
+	if !bytes.Contains(line, []byte(`"extension_ui_request"`)) || json.Unmarshal(line, &p) != nil || p.Type != "extension_ui_request" || p.ID == "" {
+		return
+	}
+	switch p.Method {
+	case "select", "confirm", "input", "editor":
+		t.pending = append(t.pending, Pending{RequestID: p.ID, Seq: seq, Line: string(line)})
+	}
+}
+
+func (t *piTracker) In(line []byte) {
+	var p piLine
+	if !bytes.Contains(line, []byte(`"extension_ui_response"`)) || json.Unmarshal(line, &p) != nil || p.Type != "extension_ui_response" {
+		return
+	}
+	t.pending = slices.DeleteFunc(t.pending, func(q Pending) bool { return q.RequestID == p.ID })
+}
+
+func (t *piTracker) Pending() []Pending { return slices.Clone(t.pending) }
 
 func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
