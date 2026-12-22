@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-22
+
 ### Added
 - `providers/pi`: the Pi coding agent (1.10.0) as an `agent.Session`, over its stdio RPC and always behind a keeper. Tools ask for approval through a small extension the provider loads; `docs/pi-rpc.md` has the protocol and what is not supported.
 - Keeper: the `pi` tracker, which lists the extension dialogs that wait for an answer.
@@ -86,7 +88,8 @@ First public release.
 - **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
 - `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
 
-[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.8...HEAD
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.9...HEAD
+[0.0.9]: https://github.com/i-am-hero-dev/agents/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/i-am-hero-dev/agents/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/i-am-hero-dev/agents/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/i-am-hero-dev/agents/compare/v0.0.5...v0.0.6
