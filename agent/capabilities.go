@@ -56,7 +56,8 @@ type Capabilities struct {
 // (Capabilities.Keep).
 type Keeper interface {
 	// TakeOver attaches to the agent an earlier host left running, if
-	// any, and reports whether one runs now. It never starts one.
+	// any, and reports whether one runs now. It never starts one. The error
+	// matches ErrHeld when someone else holds the session.
 	TakeOver(ctx context.Context) (bool, error)
 	// Detach lets go of the agent and leaves it running.
 	Detach(ctx context.Context) error

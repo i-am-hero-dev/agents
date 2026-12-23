@@ -124,6 +124,31 @@ func TestOpenRejectsOwnCallbacks(t *testing.T) {
 	}
 }
 
+// A host tells a session that another process holds from one whose agent is
+// gone by agent.ErrHeld, also when it takes the session over.
+func TestTakeOver_Held(t *testing.T) {
+	locks := t.TempDir()
+	s, err := Open(Config{SessionConfig: client.SessionConfig{LockDir: locks, Keeper: &transport.Keeper{Dir: t.TempDir()}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	l, err := client.LockSession(locks, s.ID(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := s.TakeOver(context.Background())
+	if ok || !errors.Is(err, agent.ErrHeld) || !errors.Is(err, client.ErrHeldElsewhere) {
+		t.Fatalf("held: %v, %v", ok, err)
+	}
+	if err := l.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.TakeOver(context.Background()); ok || err != nil {
+		t.Fatalf("free, no agent: %v, %v", ok, err)
+	}
+}
+
 func TestStates(t *testing.T) {
 	dir := t.TempDir()
 	var seen int

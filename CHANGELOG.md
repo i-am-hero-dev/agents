@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-23
+
+### Fixed
+- Claude and Pi sessions: the session lock is free as soon as it is dropped. Before, a program that the same process was starting at that moment could keep it a little longer, and the next start of the session failed as held elsewhere.
+- Claude: `TakeOver` of a session that another process holds returns an error that matches `agent.ErrHeld`. A host that restarts then no longer treats the agent as gone.
+
 ## [0.0.10] - 2026-12-23
 
 ### Changed

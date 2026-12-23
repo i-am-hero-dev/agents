@@ -590,7 +590,10 @@ func resultText(c json.RawMessage) string {
 func (s *Session) TakeOver(ctx context.Context) (bool, error) {
 	ok, err := s.cs.TakeOver(ctx)
 	if ok {
-		err = s.started(err)
+		return ok, s.started(err)
+	}
+	if errors.Is(err, client.ErrHeldElsewhere) {
+		err = errors.Join(err, agent.ErrHeld)
 	}
 	return ok, err
 }

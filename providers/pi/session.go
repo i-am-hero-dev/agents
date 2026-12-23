@@ -441,6 +441,9 @@ func (s *Session) unlockDir() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lock != nil {
+		// Not only Close: a program being started has a copy of the open file
+		// until it execs, and that would keep the lock.
+		_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 		_ = s.lock.Close()
 		s.lock = nil
 	}
