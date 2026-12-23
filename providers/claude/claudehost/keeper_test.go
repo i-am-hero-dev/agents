@@ -18,6 +18,7 @@ import (
 	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/host"
 	"github.com/i-am-hero-dev/agents/internal/fakeapi"
+	"github.com/i-am-hero-dev/agents/internal/keepertest"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/providers/claude/client"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -372,14 +373,9 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 		hs.Mode, hs.Prompt = "default", "Create the file."
 	}
 	t.Cleanup(func() { // the agent outlives its hosts by design; not this test
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		dirs, _ := filepath.Glob(filepath.Join(hs.KeeperDir, "*"))
 		for _, d := range dirs {
-			if c, err := keeper.Attach(ctx, d, 0); err == nil {
-				_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
-				c.Close()
-			}
+			keepertest.Kill(t, d)
 		}
 	})
 	b, _ := json.Marshal(hs)

@@ -56,6 +56,7 @@ Module: `github.com/i-am-hero-dev/agents` · Go 1.27.
 | `internal/trace` | HTML rendering for `cag trace`. |
 | `internal/procgroup` | Cross-platform process-group setup/kill. |
 | `internal/fakeapi` | Fake Anthropic Messages API (streaming + not) for tests that run the real `claude` with no model: `Start(t, Script)`, `Server.Env(home)`, `Request.Last/Has`. |
+| `internal/keepertest` | Ends a keeper a test started and waits for its last file, so the test can remove the folder. |
 | `internal/readmetest` | Parses every ```` ```go ```` fence of README.md; keep it green when editing the README. |
 
 ## Commands

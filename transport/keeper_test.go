@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/internal/keepertest"
 	"github.com/i-am-hero-dev/agents/keeper"
 )
 
@@ -47,14 +48,7 @@ func kept(t *testing.T, script string) Keeper {
 	}
 	t.Cleanup(func() { os.RemoveAll(base) })
 	dir := filepath.Join(base, "k")
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if c, err := keeper.Attach(ctx, dir, 0); err == nil {
-			_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
-			c.Close()
-		}
-	})
+	t.Cleanup(func() { keepertest.Kill(t, dir) })
 	return Keeper{
 		Inner: shAgent{script}, KeeperArgv: []string{exe}, Env: []string{"TRANSPORT_TEST_KEEPER=1"},
 		Dir: dir, Linger: 100 * time.Millisecond,
