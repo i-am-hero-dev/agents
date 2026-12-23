@@ -17,11 +17,9 @@ func Kill(t testing.TB, dir string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := keeper.Attach(ctx, dir, 1<<62) // no replay of a long journal
+	c, err := keeper.Attach(ctx, dir, 0)
 	if err != nil {
-		if c, err = keeper.Attach(ctx, dir, 0); err != nil {
-			return
-		}
+		return
 	}
 	defer c.Close()
 	_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/i-am-hero-dev/agents/internal/keepertest"
 	"github.com/i-am-hero-dev/agents/internal/keptdir"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -23,12 +24,7 @@ func keptBase(t *testing.T) transport.Keeper {
 	t.Cleanup(func() {
 		dirs, _, _ := keptdir.List(k.Dir)
 		for _, d := range dirs {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if c, err := keeper.Attach(ctx, d, 0); err == nil {
-				_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
-				c.Close()
-			}
-			cancel()
+			keepertest.Kill(t, d)
 		}
 	})
 	return k

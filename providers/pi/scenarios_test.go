@@ -14,6 +14,7 @@ import (
 
 	"github.com/i-am-hero-dev/agents/agent"
 	"github.com/i-am-hero-dev/agents/host/hosttest"
+	"github.com/i-am-hero-dev/agents/internal/keepertest"
 	"github.com/i-am-hero-dev/agents/internal/keptdir"
 	"github.com/i-am-hero-dev/agents/keeper"
 	"github.com/i-am-hero-dev/agents/transport"
@@ -104,12 +105,7 @@ func config(t *testing.T, change func(*Config)) Config {
 	t.Cleanup(func() {
 		dirs, _, _ := keptdir.List(cfg.Keeper.Dir)
 		for _, d := range dirs { // agents a failed test left
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if c, err := keeper.Attach(ctx, d, 0); err == nil {
-				_, _, _ = c.Signal(ctx, "cleanup", keeper.SigKill)
-				_ = c.Close()
-			}
-			cancel()
+			keepertest.Kill(t, d)
 		}
 		_ = os.RemoveAll(base)
 	})
