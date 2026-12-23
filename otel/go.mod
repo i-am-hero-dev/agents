@@ -3,7 +3,7 @@ module github.com/i-am-hero-dev/agents/otel
 go 1.27
 
 require (
-	github.com/i-am-hero-dev/agents v0.0.2
+	github.com/i-am-hero-dev/agents v0.0.10
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0

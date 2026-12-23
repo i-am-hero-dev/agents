@@ -3,7 +3,7 @@ module github.com/i-am-hero-dev/agents/temporal
 go 1.27
 
 require (
-	github.com/i-am-hero-dev/agents v0.0.2
+	github.com/i-am-hero-dev/agents v0.0.10
 	github.com/stretchr/testify v1.11.1
 	go.temporal.io/sdk v1.50.0
 )

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-23
+
+### Changed
+- v0.0.1 to v0.0.9 are retracted: `go get` no longer picks them and warns where one is in use. The API is the same as in v0.0.9, so upgrading needs no code change.
+
 ## [0.0.9] - 2026-12-22
 
 ### Added
@@ -88,7 +93,8 @@ First public release.
 - **`agent.Session` gained `Capabilities()`**: an implementation outside this module must add it, and return an error wrapping `agent.ErrUnsupported` for what it does not claim (`host/hosttest.Run` checks this).
 - `transport.DefaultGatewayImage` is now `agents/gateway:dev`; set `GatewayImage` to keep an image built under another name.
 
-[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.9...HEAD
+[Unreleased]: https://github.com/i-am-hero-dev/agents/compare/v0.0.10...HEAD
+[0.0.10]: https://github.com/i-am-hero-dev/agents/compare/v0.0.9...v0.0.10
 [0.0.9]: https://github.com/i-am-hero-dev/agents/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/i-am-hero-dev/agents/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/i-am-hero-dev/agents/compare/v0.0.6...v0.0.7

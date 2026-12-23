@@ -19,4 +19,4 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 )
 
-retract v0.0.1 // tagged before the history was squashed; use v0.0.2
+retract [v0.0.1, v0.0.9] // early versions, replaced; use v0.0.10 or later
