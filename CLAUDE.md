@@ -78,6 +78,14 @@ go run ./cmd/cag runs ./checkpoints [runID]  # durable graph runs / one run's lo
 go run ./cmd/cag pause ./checkpoints <runID> # pause a run before its next node
 ```
 
+## Releases
+
+A version tag is never pushed by hand: the Go module proxy keeps every
+published version for good. The maintainers tag `main` with a script that
+first checks the changelog entry, CI, and the tree and commits for secrets and
+private names. Samples in tests and comments are invented: `acme`,
+`example.com`, `/work/app`.
+
 ## Quality bar
 
 - **Code coverage must stay > 90%** (statements, across the substantive

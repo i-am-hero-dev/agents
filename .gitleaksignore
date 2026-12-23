@@ -1,0 +1,3 @@
+# Fake values in tests that gitleaks takes for secrets. Add a line only after
+# checking that the value is not a real secret.
+tools/fuzz_test.go:generic-api-key:12

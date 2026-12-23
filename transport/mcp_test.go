@@ -56,20 +56,20 @@ func TestStrictMCP(t *testing.T) {
 }
 
 func TestSbxMCP(t *testing.T) {
-	secs, allow, js, err := SbxMCP(SbxMCPServer{Name: "fridge-menu", URL: "https://admin.fridge.menu/mcp", ValueEnv: "TOK"},
+	secs, allow, js, err := SbxMCP(SbxMCPServer{Name: "acme-shop", URL: "https://admin.example.com/mcp", ValueEnv: "TOK"},
 		SbxMCPServer{Name: "kb", URL: "http://kb.local:8080/", Header: "X-Key", ValueEnv: "KB"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(secs) != 2 || secs[0].Env != "CAG_MCP_FRIDGE_MENU" || secs[0].Hosts[0] != "admin.fridge.menu" || secs[0].ValueEnv != "TOK" ||
-		secs[0].Placeholder != "cag-mcp-placeholder-fridge-menu" {
+	if len(secs) != 2 || secs[0].Env != "CAG_MCP_ACME_SHOP" || secs[0].Hosts[0] != "admin.example.com" || secs[0].ValueEnv != "TOK" ||
+		secs[0].Placeholder != "cag-mcp-placeholder-acme-shop" {
 		t.Fatalf("secrets %+v", secs)
 	}
-	if strings.Join(allow, ",") != "admin.fridge.menu:443,kb.local:8080" {
+	if strings.Join(allow, ",") != "admin.example.com:443,kb.local:8080" {
 		t.Fatalf("allow %v", allow)
 	}
-	if !strings.Contains(js, `"Authorization":"${CAG_MCP_FRIDGE_MENU}"`) || !strings.Contains(js, `"X-Key":"${CAG_MCP_KB}"`) ||
-		!strings.Contains(js, `"url":"https://admin.fridge.menu/mcp"`) {
+	if !strings.Contains(js, `"Authorization":"${CAG_MCP_ACME_SHOP}"`) || !strings.Contains(js, `"X-Key":"${CAG_MCP_KB}"`) ||
+		!strings.Contains(js, `"url":"https://admin.example.com/mcp"`) {
 		t.Fatalf("config %s", js)
 	}
 	for _, bad := range [][]SbxMCPServer{

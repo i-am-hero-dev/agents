@@ -12,7 +12,7 @@ var slugUnsafe = regexp.MustCompile(`[^A-Za-z0-9-]`)
 
 // ProjectSlug is the directory name the claude CLI uses for a project under
 // ~/.claude/projects: the absolute path with every character other than a
-// letter, digit or '-' replaced by '-' ("/Volumes/A/x" → "-Volumes-A-x").
+// letter, digit or '-' replaced by '-' ("/work/app/x" → "-work-app-x").
 func ProjectSlug(path string) string {
 	return slugUnsafe.ReplaceAllString(path, "-")
 }

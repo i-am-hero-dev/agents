@@ -7,7 +7,7 @@ import (
 )
 
 func FuzzProjectSlug(f *testing.F) {
-	for _, s := range []string{"/Volumes/A/x", "/a/b_c.d", "/ü/日本", ""} {
+	for _, s := range []string{"/work/app/x", "/a/b_c.d", "/ü/日本", ""} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, p string) {
