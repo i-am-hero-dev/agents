@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-12-25
+
 ### Added
 - Codex: `Config.MCPServers` gives one new thread its own HTTP MCP servers, with headers such as a bearer token. They are sent over the app-server socket only, so a token is in no config file, command line, event or saved rollout. `Trusted` runs a server's tools without an approval.
 
