@@ -33,6 +33,9 @@ type Config struct {
 	Model          string
 	ApprovalPolicy string
 	Sandbox        string
+	// MCPServers are added to the servers of CODEX_HOME for a new thread. The
+	// app-server keeps them while the thread is loaded, so a resume sends none.
+	MCPServers map[string]MCPServer
 }
 
 type Session struct {
@@ -56,6 +59,9 @@ var _ agent.Session = (*Session)(nil)
 func Open(config Config) (*Session, error) {
 	if config.ID == "" || !filepath.IsAbs(config.Socket) || !filepath.IsAbs(config.Cwd) {
 		return nil, errors.New("codex: ID and absolute socket and workspace paths are required")
+	}
+	if err := checkMCPServers(config.MCPServers); err != nil {
+		return nil, err
 	}
 	if cwd, err := filepath.EvalSymlinks(config.Cwd); err == nil {
 		config.Cwd = cwd
@@ -143,6 +149,9 @@ func (s *Session) attach(ctx context.Context) error {
 		}
 		if s.config.Sandbox != "" {
 			params["sandbox"] = s.config.Sandbox
+		}
+		if len(s.config.MCPServers) > 0 {
+			params["config"] = mcpConfig(s.config.MCPServers)
 		}
 	}
 	err = c.call(ctx, method, params, func(raw json.RawMessage) error {

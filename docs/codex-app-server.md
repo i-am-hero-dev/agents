@@ -40,6 +40,18 @@ interruption for an explicit turn cancellation. A successful
 unsubscribe acknowledges the subscription change. It gives no receipt
 that an active turn was preserved or the thread was unloaded.
 
+## MCP servers of one thread
+
+`thread/start` takes config overrides, so a thread can have an MCP server
+that is not in `CODEX_HOME` (`Config.MCPServers`). With 0.179.0 its headers
+stay in the memory of the app-server: they were in no event, file of the
+Codex home or command line, also after a `thread/resume`. A client that
+reconnects does not send them again.
+
+Before a call Codex asks with `mcpServer/elicitation/request`, which the
+provider refuses, so the tool does not run. `Trusted` sets
+`default_tools_approval_mode = "approve"` for that server.
+
 ## Real-binary observations
 
 On macOS, 0.179.0 bound a Unix socket with an isolated Codex home and
