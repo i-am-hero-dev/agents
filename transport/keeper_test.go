@@ -285,3 +285,47 @@ func TestKeeperLauncherChecksProcessIdentity(t *testing.T) {
 		t.Fatal("failed startup did not stop its keeper")
 	}
 }
+
+func TestKeeperStdinTimeouts(t *testing.T) {
+	k := kept(t, echoScript)
+	k.WriteTimeout, k.EOFTimeout = 400*time.Millisecond, 200*time.Millisecond
+	p := startKept(t, k)
+	check := func(p *KeeperProcess, write, eof time.Duration) {
+		t.Helper()
+		if p.writeTimeout != write || p.eofTimeout != eof {
+			t.Fatalf("write/EOF = %v/%v, want %v/%v", p.writeTimeout, p.eofTimeout, write, eof)
+		}
+		if err := p.Detach(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(p, k.WriteTimeout, k.EOFTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	p, err := k.Reattach(ctx, k.Dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(p, k.WriteTimeout, k.EOFTimeout)
+	p, err = Reattach(ctx, k.Dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(p, 0, 10*time.Second)
+}
+
+// An unresponsive agent fills the stdin pipe. The caller must hear that
+// delivery is uncertain, even when the keeper's write timeout fires first.
+func TestKeeperBlockedCommandTimeout(t *testing.T) {
+	k := kept(t, "exec sleep 60")
+	k.WriteTimeout = 200 * time.Millisecond
+	p := startKept(t, k)
+	defer p.Detach()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w := p.Stdin().(keeperStdin)
+	_, err := w.WriteCommand(ctx, "blocked", []byte(strings.Repeat("x", 2<<20)))
+	if !errors.Is(err, keeper.ErrUncertain) || ctx.Err() != nil {
+		t.Fatalf("blocked command: %v, caller: %v", err, ctx.Err())
+	}
+}

@@ -453,6 +453,9 @@ func (p *engineProcess) Stop(grace time.Duration, done <-chan struct{}) {
 	case <-done:
 	case <-p.exited:
 	case <-t.C:
-		_ = p.e.KillContainer(ctx, p.id, "SIGKILL")
+		// A long grace period can outlast the deadline of the first signal.
+		killCtx, stop := context.WithTimeout(context.Background(), engineTimeout)
+		defer stop()
+		_ = p.e.KillContainer(killCtx, p.id, "SIGKILL")
 	}
 }

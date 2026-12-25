@@ -259,7 +259,7 @@ func (s *Session) recover(ctx context.Context, dir string) (*run, error) {
 		return nil, nil // never started
 	}
 	var p process
-	k, err := transport.Reattach(ctx, dir, 0)
+	k, err := s.cfg.Keeper.Reattach(ctx, dir, 0)
 	switch {
 	case err == nil:
 		p = k

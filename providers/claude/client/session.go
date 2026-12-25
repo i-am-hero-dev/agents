@@ -476,9 +476,6 @@ func (s *Session) Close() error {
 	return err
 }
 
-// interruptWait bounds how long stop waits for an interrupted turn to end.
-var interruptWait = 10 * time.Second
-
 // stop ends the process (interrupting a turn first) and drops the lock.
 // Callers hold s.mu.
 func (s *Session) stop(ctx context.Context, why string) error {
@@ -491,7 +488,7 @@ func (s *Session) stop(ctx context.Context, why string) error {
 		// at once (verified on 2.1.352).
 		interrupted := c.Active()
 		if interrupted {
-			ictx, cancel := context.WithTimeout(ctx, interruptWait)
+			ictx, cancel := context.WithTimeout(ctx, shutdownWait(s.cfg.InterruptWait, 10*time.Second))
 			if c.Interrupt(ictx) == nil {
 				for c.Active() && ictx.Err() == nil {
 					time.Sleep(20 * time.Millisecond)
@@ -636,7 +633,7 @@ func (s *Session) recover(ctx context.Context, dir string) (*Client, bool, error
 		return nil, false, nil // never started
 	}
 	var proc transport.Process
-	p, err := transport.Reattach(ctx, dir, 0)
+	p, err := s.cfg.Keeper.Reattach(ctx, dir, 0)
 	switch {
 	case err == nil:
 		proc = p

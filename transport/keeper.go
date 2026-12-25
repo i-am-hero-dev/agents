@@ -51,6 +51,12 @@ type Keeper struct {
 	Linger time.Duration
 	// StartTimeout bounds waiting for the keeper to listen (0: 10s).
 	StartTimeout time.Duration
+	// WriteTimeout caps stdin writes, including WriteCommand. By default
+	// Write and WriteNote wait one minute and WriteCommand uses only the
+	// caller's context. A timeout does not imply non-delivery.
+	WriteTimeout time.Duration
+	// EOFTimeout bounds the acknowledgement of stdin close (default 10s).
+	EOFTimeout time.Duration
 }
 
 // Capabilities: a kept process survives this host; Resume is the inner
@@ -156,7 +162,7 @@ func (k Keeper) launch(ctx context.Context, agent *exec.Cmd) (Process, error) {
 	case err := <-started.Exited:
 		return nil, fmt.Errorf("transport: keeper ended before it was ready: %v", err)
 	}
-	p, err := Reattach(rctx, k.Dir, 0)
+	p, err := k.Reattach(rctx, k.Dir, 0)
 	if err != nil {
 		return nil, abortKeeper(ctx, started, err)
 	}
@@ -167,9 +173,10 @@ func (k Keeper) launch(ctx context.Context, agent *exec.Cmd) (Process, error) {
 // line into a keeper command, Stdout is the agent's output from the
 // journal. Lines gives the same output with each line's seq.
 type KeeperProcess struct {
-	conn  *keeper.Conn
-	dir   string
-	after int64
+	writeTimeout, eofTimeout time.Duration
+	conn                     *keeper.Conn
+	dir                      string
+	after                    int64
 
 	idMu   sync.Mutex
 	nextID int64
@@ -193,11 +200,21 @@ type KeeperProcess struct {
 // at attach. A client that rebuilds its state from the journal
 // (client.Config.Process) needs after = 0.
 func Reattach(ctx context.Context, dir string, after int64) (*KeeperProcess, error) {
+	return Keeper{}.Reattach(ctx, dir, after)
+}
+
+// Reattach is like Reattach with the stdin timeouts of k. The directory is
+// explicit because one session can have a journal per process.
+func (k Keeper) Reattach(ctx context.Context, dir string, after int64) (*KeeperProcess, error) {
 	c, err := keeper.Attach(ctx, dir, after)
 	if err != nil {
 		return nil, err
 	}
-	return &KeeperProcess{conn: c, dir: dir, after: after, done: make(chan struct{})}, nil
+	if k.EOFTimeout <= 0 {
+		k.EOFTimeout = 10 * time.Second
+	}
+	return &KeeperProcess{conn: c, dir: dir, after: after, done: make(chan struct{}),
+		writeTimeout: k.WriteTimeout, eofTimeout: k.EOFTimeout}, nil
 }
 
 // After is the seq this Process was attached after.
@@ -292,7 +309,11 @@ func (w keeperStdin) Write(b []byte) (int, error) { return w.WriteNote(b, "") }
 // WriteNote writes like Write and journals note with the line (never sent
 // to the agent).
 func (w keeperStdin) WriteNote(b []byte, note string) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	wait := w.p.writeTimeout
+	if wait <= 0 {
+		wait = time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	return w.write(ctx, w.p.newID(), b, note)
 }
@@ -303,6 +324,11 @@ func (w keeperStdin) LookupCommand(ctx context.Context, id string) (int64, error
 }
 
 func (w keeperStdin) WriteCommand(ctx context.Context, id string, b []byte) (int, error) {
+	if w.p.writeTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, w.p.writeTimeout)
+		defer cancel()
+	}
 	return w.write(ctx, "caller:"+id, b, "")
 }
 
@@ -319,7 +345,7 @@ func (w keeperStdin) write(ctx context.Context, id string, b []byte, note string
 
 // Close closes the agent's stdin (EOF), which ends a stream-json CLI.
 func (w keeperStdin) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), w.p.eofTimeout)
 	defer cancel()
 	_, _, err := w.p.conn.EOF(ctx, w.p.newID())
 	if errors.Is(err, keeper.ErrExited) {
@@ -425,7 +451,10 @@ func (p *KeeperProcess) Stop(grace time.Duration, done <-chan struct{}) {
 	case <-done:
 	case <-p.done:
 	case <-time.After(grace):
-		_, _, _ = p.conn.Signal(ctx, p.newID(), keeper.SigKill)
+		// A long grace period can outlast the deadline of the first signal.
+		killCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_, _, _ = p.conn.Signal(killCtx, p.newID(), keeper.SigKill)
 	}
 }
 

@@ -64,6 +64,10 @@ type Config struct {
 	Env             []string            // extra env
 	ExtraArgs       []string            // verbatim passthrough
 	StartTimeout    time.Duration       // bound on process startup (default 30s)
+	// Shutdown intervals are independent. Non-positive values use defaults.
+	InterruptWait  time.Duration // wait for an interrupted turn in Session.StopProc (default 10s)
+	ExitWait       time.Duration // wait after closing stdin before stopping the process (default 5s)
+	TerminateGrace time.Duration // wait between terminate and kill (default 2s)
 
 	// SessionID starts a new session under this id (--session-id). It must be
 	// a UUID; NewSessionID makes one. A host that picks the id up front can
@@ -1355,6 +1359,13 @@ func (c *Client) Query(ctx context.Context, prompt string, onEvent func(claudecl
 	}
 }
 
+func shutdownWait(d, fallback time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return fallback
+}
+
 // Close shuts the session down: closes stdin (signalling EOF), waits briefly
 // for graceful exit, then kills the process group. Safe to call multiple times.
 // A non-nil error reports a non-zero exit, with the tail of the CLI's stderr
@@ -1376,11 +1387,11 @@ func (c *Client) Close() error {
 			c.terminateRemote()
 		}
 		return c.exitErr()
-	case <-time.After(5 * time.Second):
+	case <-time.After(shutdownWait(c.cfg.ExitWait, 5*time.Second)):
 		var rw sync.WaitGroup
 		rw.Add(1)
 		go func() { defer rw.Done(); c.terminateRemote() }()
-		c.proc.Stop(2*time.Second, c.done)
+		c.proc.Stop(shutdownWait(c.cfg.TerminateGrace, 2*time.Second), c.done)
 		<-c.done
 		rw.Wait()
 		return c.exitErr()
