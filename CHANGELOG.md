@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12] - 2026-12-25
+
 ### Added
 - Keeper stdin write and EOF timeouts can be configured per process, including on reattachment. Claude clients can set the interrupt, exit and termination grace periods independently. Existing defaults are unchanged.
 
