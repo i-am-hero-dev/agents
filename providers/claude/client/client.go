@@ -285,6 +285,9 @@ type Client struct {
 	done     chan struct{}
 	closing  chan struct{} // closed when Close starts; the pump then drops events
 	closed   atomic.Bool
+	// detaching is set before Detach cancels the callbacks: the agent lives
+	// on, so a cancelled callback must not answer its request.
+	detaching atomic.Bool
 
 	// caughtUp closes once a kept process's journal, as it was at attach,
 	// is read (lineLoop); New waits for it.
@@ -954,9 +957,11 @@ func (c *Client) inLine(line []byte, seq int64, replayed, emit bool, note string
 }
 
 // Detach leaves a kept agent (a keeper process, see transport.Keeper)
-// running and ends this client: its pending callbacks are cancelled and
-// EventExited follows. A later client takes the agent over with
-// Config.Process = transport.Reattach(...). Other processes cannot detach.
+// running and ends this client: its pending callbacks are cancelled, their
+// requests stay unanswered, and EventExited follows. An answer given at that
+// moment may not reach the agent; its request then stays open too. A later
+// client takes the agent over with Config.Process = transport.Reattach(...).
+// Other processes cannot detach.
 func (c *Client) Detach() error {
 	d, ok := c.proc.(interface{ Detach() error })
 	if !ok {
@@ -966,6 +971,7 @@ func (c *Client) Detach() error {
 		return nil
 	}
 	close(c.closing)
+	c.detaching.Store(true)
 	c.baseCancel()
 	err := d.Detach()
 	<-c.done

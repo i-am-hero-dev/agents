@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Claude: `Detach` no longer answers a permission request or hook that is still open. Before, the agent could get the error "session ended while the callback ran" in the moment before the connection closed; the request was then gone, and the next host could not show it.
+
 ## [0.0.13] - 2026-12-25
 
 ### Added

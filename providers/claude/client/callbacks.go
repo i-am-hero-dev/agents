@@ -232,6 +232,10 @@ func permissionEventOf(req incomingControlRequest) (PermissionEvent, bool) {
 // errWithdrawn is the cancel cause of a callback whose request the CLI withdrew.
 var errWithdrawn = errStr2("the CLI withdrew the request")
 
+// errSessionEnded is the result of a callback that had no answer yet when the
+// session ended.
+var errSessionEnded = errStr2("session ended while the callback ran")
+
 // handleControlRequest dispatches an incoming control_request to the configured
 // permission or hook callback and writes the control_response. Unknown or
 // unhandled subtypes get an error response so the CLI does not hang.
@@ -255,6 +259,9 @@ func (c *Client) handleControl(line []byte, seq int64, show bool) {
 	}
 
 	data, err := c.dispatchControl(req)
+	if errors.Is(err, errSessionEnded) && c.detaching.Load() {
+		return // the agent lives on and waits: a later client gets the request again
+	}
 	note := ""
 	if _, ok := data[timedOutKey]; ok {
 		note = noteTimeout
@@ -401,6 +408,7 @@ func (c *Client) runCallback(id string, d time.Duration, fn func(context.Context
 	type result struct {
 		data map[string]any
 		err  error
+		late bool // returned after ctx ended, so it may only say that
 	}
 	ch := make(chan result, 1)
 	go func() {
@@ -408,23 +416,36 @@ func (c *Client) runCallback(id string, d time.Duration, fn func(context.Context
 		// leave the CLI waiting for a reply.
 		defer func() {
 			if p := recover(); p != nil {
-				ch <- result{nil, fmt.Errorf("callback panicked: %v", p)}
+				ch <- result{nil, fmt.Errorf("callback panicked: %v", p), ctx.Err() != nil}
 			}
 		}()
 		data, err := fn(ctx)
-		ch <- result{data, err}
+		ch <- result{data, err, ctx.Err() != nil}
 	}()
 
+	ended := func() error {
+		if errors.Is(context.Cause(ctx), errWithdrawn) {
+			return errWithdrawn
+		}
+		return errSessionEnded
+	}
 	select {
 	case <-timeout:
 		cancel(&timeoutError{d})
 		return nil, &timeoutError{d}
 	case <-ctx.Done():
-		if cause := context.Cause(ctx); errors.Is(cause, errWithdrawn) {
-			return nil, errWithdrawn
+		select {
+		case r := <-ch: // answered just before the end
+			if !r.late && !errors.Is(ended(), errWithdrawn) {
+				return r.data, r.err
+			}
+		default:
 		}
-		return nil, fmt.Errorf("session ended while the callback ran")
+		return nil, ended()
 	case r := <-ch:
+		if r.late {
+			return nil, ended()
+		}
 		return r.data, r.err
 	}
 }
