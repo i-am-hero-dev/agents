@@ -96,6 +96,9 @@
 // control_response for its request id; the keeper replays nothing to the
 // agent on attach.
 //
+// An agent whose controller never comes back runs until it ends by itself,
+// unless Config.Unattended bounds the time without a controller.
+//
 // The agent's own process group may not attach (best effort: a child that
 // called setsid is not recognised).
 //

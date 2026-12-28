@@ -40,6 +40,12 @@ type Config struct {
 	// Linger is how long the keeper keeps serving after the agent exited
 	// (0: 10 minutes), so a controller can read the end.
 	Linger time.Duration
+	// Unattended ends the agent (Exit.Reason "unattended") once no controller
+	// was attached for this long (0: never). The keeper cannot tell a host that
+	// restarts from one that is gone for good, so it is the longest absence a
+	// host may have. The parent process says nothing: under a service manager
+	// it is pid 1 from the start. The time a machine sleeps does not count.
+	Unattended time.Duration
 	// Queue is how many messages wait for a slow controller (0: 8192). A
 	// controller that falls further behind is disconnected; it re-attaches
 	// from the last seq it saw.
@@ -212,6 +218,10 @@ func Run(ctx context.Context, cfg Config) error {
 		case <-k.exited:
 		}
 	}()
+
+	if cfg.Unattended > 0 {
+		go k.watchAttended()
+	}
 
 	state, werr := cmd.Process.Wait()
 	k.mu.Lock()
@@ -461,6 +471,34 @@ func (k *keeper) finish(state *os.ProcessState, werr error) error {
 	k.mu.Unlock()
 	close(k.exited)
 	return ferr
+}
+
+// watchAttended ends the agent when nobody was attached for cfg.Unattended.
+// The epoch tells of a controller that came and went between two looks.
+func (k *keeper) watchAttended() {
+	t := time.NewTicker(min(max(k.cfg.Unattended/10, time.Millisecond), time.Minute))
+	defer t.Stop()
+	alone, epoch := time.Now(), int64(0)
+	for {
+		select {
+		case <-k.exited:
+			return
+		case <-t.C:
+		}
+		k.mu.Lock()
+		if !k.running { // it ended by itself; its output is still being read
+			k.mu.Unlock()
+			return
+		}
+		if k.ctl != nil || k.epoch != epoch {
+			alone, epoch = time.Now(), k.epoch
+		} else if time.Since(alone) >= k.cfg.Unattended {
+			k.endAgentLocked("unattended")
+			k.mu.Unlock()
+			return
+		}
+		k.mu.Unlock()
+	}
 }
 
 // endAgent terminates the agent's process group, then kills it.

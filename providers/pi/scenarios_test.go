@@ -44,13 +44,14 @@ func (h hostSetup) config() Config {
 	exe, _ := os.Executable()
 	return Config{
 		ID: h.ID, WorkDir: h.WorkDir, SessionDir: h.SessionDir, Binary: h.Binary, Model: h.Model, Env: h.Env,
-		Keeper: transport.Keeper{KeeperArgv: []string{exe}, Env: []string{"AGENTS_TEST_KEEPER=1"}, Dir: h.KeeperDir, Linger: 300 * time.Millisecond},
+		Keeper: transport.Keeper{KeeperArgv: []string{exe}, Env: []string{"AGENTS_TEST_KEEPER=1"}, Dir: h.KeeperDir, Linger: 300 * time.Millisecond, Unattended: keepertest.Unattended},
 	}
 }
 
 // childHost opens a session, sends a message that needs an approval, says so
 // and waits to be killed.
 func childHost(raw string) int {
+	keepertest.ExitWithParent()
 	var set hostSetup
 	if err := json.Unmarshal([]byte(raw), &set); err != nil {
 		return 1

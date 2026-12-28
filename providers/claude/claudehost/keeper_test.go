@@ -2,6 +2,7 @@ package claudehost
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,10 +25,12 @@ import (
 	"github.com/i-am-hero-dev/agents/transport"
 )
 
-// The test binary is also the keeper (AGENTS_TEST_KEEPER) and the host
-// that the tests kill (AGENTS_TEST_HOST).
+// The test binary is also the keeper (AGENTS_TEST_KEEPER), the host that the
+// tests kill (AGENTS_TEST_HOST) and, under the name "claude", the agent.
 func TestMain(m *testing.M) {
 	switch {
+	case filepath.Base(os.Args[0]) == "claude": // first: it inherits the keeper's environment
+		os.Exit(runFakeClaude(os.Args[1:]))
 	case os.Getenv("AGENTS_TEST_KEEPER") == "1":
 		os.Exit(keeper.Main(os.Args[1:], os.Stderr))
 	case os.Getenv("AGENTS_TEST_HOST") != "":
@@ -43,11 +46,14 @@ type hostSetup struct {
 	configure  func(*hostSetup, string)
 	beforeKill func()
 
-	Registry  string   `json:"registry"`
-	KeeperDir string   `json:"keeper_dir"`
-	WorkDir   string   `json:"workdir"`
-	Env       []string `json:"env"`
-	Consumer  string   `json:"consumer"` // file the consumer appends events to
+	Registry  string `json:"registry"`
+	KeeperDir string `json:"keeper_dir"`
+	Claude    string `json:"claude"` // the agent's program (not in Docker)
+	// Unattended is the keeper's (0: keepertest.Unattended).
+	Unattended time.Duration `json:"unattended,omitempty"`
+	WorkDir    string        `json:"workdir"`
+	Env        []string      `json:"env"`
+	Consumer   string        `json:"consumer"` // file the consumer appends events to
 	// The child crashes (os.Exit, nothing cleaned up) at event number
 	// CrashAt: "before" it writes it, "write" after writing it and before
 	// Commit, "commit" after Commit. Empty: it runs until killed.
@@ -90,7 +96,7 @@ func (hs hostSetup) open(t testing.TB) *host.Host {
 func (hs hostSetup) opener() host.Opener {
 	exe, _ := os.Executable()
 	return func(spec host.Spec) (host.Session, error) {
-		var tr transport.Transport
+		var tr transport.Transport = transport.Local{Binary: hs.Claude}
 		if hs.Docker != nil {
 			tr = *hs.Docker
 		}
@@ -102,7 +108,7 @@ func (hs hostSetup) opener() host.Opener {
 			ID: spec.ID, Existing: spec.Existing,
 			Keeper: &transport.Keeper{
 				KeeperArgv: []string{exe}, Env: []string{"AGENTS_TEST_KEEPER=1"},
-				Dir: hs.KeeperDir, Tracker: "claude", Linger: 2 * time.Second,
+				Dir: hs.KeeperDir, Tracker: "claude", Linger: 2 * time.Second, Unattended: cmp.Or(hs.Unattended, keepertest.Unattended),
 			},
 			Committed: CommittedFrom(spec.Committed),
 		}, Counted: spec.Counted})
@@ -196,6 +202,7 @@ func consume(ctx context.Context, h *host.Host, id string, after int64, file str
 // childHost is a host that starts the session, sends the prompt and
 // consumes until it crashes or is killed.
 func childHost() int {
+	keepertest.ExitWithParent()
 	var hs hostSetup
 	if err := json.Unmarshal([]byte(os.Getenv("AGENTS_TEST_HOST")), &hs); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -344,9 +351,6 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 	t.Helper()
 	var hs hostSetup
 	set(&hs)
-	if _, err := exec.LookPath("claude"); err != nil && hs.configure == nil {
-		t.Skip("claude binary not on PATH")
-	}
 	home := t.TempDir()
 	model := slowModel
 	if hs.Approving {
@@ -367,6 +371,8 @@ func keptRunOpt(t *testing.T, set func(*hostSetup)) hostSetup {
 	hs.WorkDir, hs.Env, hs.Consumer = t.TempDir(), srv.Env(home), filepath.Join(base, "consumer.jsonl")
 	if hs.configure != nil {
 		hs.configure(&hs, srv.URL)
+	} else {
+		hs.Claude = keptClaude(t, base)
 	}
 	hs.Prompt = "Run the slow command."
 	if hs.Approving {
@@ -850,6 +856,26 @@ func TestKeeper_InterruptCommandAfterCrash(t *testing.T) {
 // agent over and every event reaches the consumer once, in order.
 func TestKeeper_HostKilledMidTurn(t *testing.T) {
 	finish(t, keptRun(t, 0, "", true))
+}
+
+// The host is killed and no other one comes: the keeper ends the agent, then
+// itself. The test does what a killed test run cannot, so it kills nothing.
+func TestKeeper_HostGoneForGood(t *testing.T) {
+	hs := keptRunOpt(t, func(hs *hostSetup) { hs.kill, hs.Unattended = true, 3*time.Second })
+	dir := filepath.Join(hs.KeeperDir, "1")
+	in, err := keeper.ReadInfo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alive := func(pid int) bool { return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }
+	for deadline := time.Now().Add(20 * time.Second); alive(in.KeeperPID) || alive(in.AgentPID); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("still running: keeper %t, agent %t", alive(in.KeeperPID), alive(in.AgentPID))
+		}
+	}
+	if e, err := keeper.ReadExit(dir); err != nil || e.Reason != "unattended" {
+		t.Fatalf("exit: %+v %v", e, err)
+	}
 }
 
 // S6: the host crashes at each acknowledgement boundary of an event: before

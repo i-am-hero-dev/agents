@@ -49,6 +49,11 @@ type Keeper struct {
 	// Linger is how long the keeper serves after the agent exited (0: the
 	// keeper's default).
 	Linger time.Duration
+	// Unattended ends the agent once no host was attached for this long (0:
+	// never, so the agent of a host that is gone for good runs on). It must be
+	// longer than any restart of the host. See keeper.Config.Unattended. A
+	// DockerSandbox still has to be removed (RemoveKeptSandbox).
+	Unattended time.Duration
 	// StartTimeout bounds waiting for the keeper to listen (0: 10s).
 	StartTimeout time.Duration
 	// WriteTimeout caps stdin writes, including WriteCommand. By default
@@ -117,6 +122,9 @@ func (k Keeper) launch(ctx context.Context, agent *exec.Cmd) (Process, error) {
 	}
 	if k.Linger > 0 {
 		argv = append(argv, "-linger", k.Linger.String())
+	}
+	if k.Unattended > 0 {
+		argv = append(argv, "-unattended", k.Unattended.String())
 	}
 	argv = append(argv, "--")
 	argv = append(argv, agent.Path)

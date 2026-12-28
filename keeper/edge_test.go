@@ -746,3 +746,58 @@ func TestLookupNotedWrite(t *testing.T) {
 		t.Fatalf("invalid signal: %v", err)
 	}
 }
+
+// An agent nobody is attached to ends after Unattended; an attached
+// controller keeps it, and its detach starts the time anew.
+func TestUnattended(t *testing.T) {
+	const bound = 2 * time.Second
+	dir, done := start(t, func(c *Config) { c.Unattended = bound })
+	c := attach(t, dir, 0)
+	time.Sleep(bound * 3 / 2)
+	if _, err := ReadExit(dir); err == nil {
+		t.Fatal("the agent ended with a controller attached")
+	}
+	c.Close()
+	time.Sleep(bound * 6 / 10)
+	left := time.Now()
+	attach(t, dir, 0).Close() // shorter than the keeper's look: only the epoch tells
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		done <- nil // for the cleanup
+	case <-time.After(10 * time.Second):
+		t.Fatal("the keeper runs on")
+	}
+	e, err := ReadExit(dir)
+	if err != nil || e.Reason != "unattended" {
+		t.Fatalf("exit: %+v %v", e, err)
+	}
+	if d := e.Time.Sub(left); d < bound*8/10 {
+		t.Fatalf("ended %v after the detach, want about %v", d, bound)
+	}
+}
+
+func TestMainRejectsNegativeUnattended(t *testing.T) {
+	var stderr strings.Builder
+	if code := Main([]string{"-dir", t.TempDir(), "-unattended", "-1s", "--", "true"}, &stderr); code != 2 {
+		t.Fatalf("exit code %d: %s", code, stderr.String())
+	}
+}
+
+// An agent that ended by itself is not "unattended", though its output is
+// held open (by a grandchild) past the bound.
+func TestUnattendedKeepsTheRealExit(t *testing.T) {
+	dir, done := start(t, func(c *Config) {
+		c.Args = []string{"sh", "-c", "sleep 3 & exit 0"}
+		c.Unattended, c.KillAfter = time.Second, 2*time.Second
+	})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	done <- nil // for the cleanup
+	if e, err := ReadExit(dir); err != nil || e.Code != 0 || e.Reason != "" {
+		t.Fatalf("exit: %+v %v", e, err)
+	}
+}

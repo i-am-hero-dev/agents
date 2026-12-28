@@ -51,7 +51,7 @@ func kept(t *testing.T, script string) Keeper {
 	t.Cleanup(func() { keepertest.Kill(t, dir) })
 	return Keeper{
 		Inner: shAgent{script}, KeeperArgv: []string{exe}, Env: []string{"TRANSPORT_TEST_KEEPER=1"},
-		Dir: dir, Linger: 100 * time.Millisecond,
+		Dir: dir, Linger: 100 * time.Millisecond, Unattended: keepertest.Unattended,
 	}
 }
 
@@ -283,6 +283,24 @@ func TestKeeperLauncherChecksProcessIdentity(t *testing.T) {
 	}
 	if !stopped {
 		t.Fatal("failed startup did not stop its keeper")
+	}
+}
+
+func TestKeeperPassesUnattended(t *testing.T) {
+	for want, d := range map[string]time.Duration{"-unattended 24h0m0s ": 24 * time.Hour, "": 0} {
+		k := kept(t, echoScript)
+		k.Unattended = d
+		var got string
+		k.Launcher = func(_ context.Context, spec KeeperLaunch) (StartedKeeper, error) {
+			got = strings.Join(spec.Args, " ")
+			return StartedKeeper{}, errors.New("not started")
+		}
+		if _, err := k.Start(context.Background(), nil, CommandOpts{WorkDir: t.TempDir()}, Stdio{}); err == nil {
+			t.Fatal("started")
+		}
+		if !strings.Contains(got, want) || (want == "" && strings.Contains(got, "-unattended")) {
+			t.Fatalf("Unattended %v: %s", d, got)
+		}
 	}
 }
 

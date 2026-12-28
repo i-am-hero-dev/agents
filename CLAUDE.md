@@ -111,6 +111,11 @@ private names. Samples in tests and comments are invented: `acme`,
   never reached the fake (traffic went elsewhere). Gate the parent test, not
   only its subtests. Never pick a fixed port for a fake: this session's own
   API proxy may sit on it (`ANTHROPIC_BASE_URL`).
+  Exception: the local `claudehost` keeper tests kill hosts, so they run a fake CLI on
+  the same `fakeapi`; `go test -tags realclaude ./providers/claude/claudehost/`
+  runs them on the real one (do it when the CLI or that fake changes).
+- A test that starts a keeper process sets `Unattended: keepertest.Unattended`
+  and calls `keepertest.Kill` in `t.Cleanup`: a killed test run has no cleanup.
 - Keep infrastructure out of the SDK. New infra hooks = new seams (callbacks,
   interfaces, config), never a hard dependency.
 - Cost is read via `StreamEvent.Cost()` — current CLI emits `total_cost_usd`,

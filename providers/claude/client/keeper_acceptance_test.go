@@ -47,6 +47,7 @@ func keptTransport(t *testing.T) transport.Keeper {
 		Dir:        dir,
 		Tracker:    "claude",
 		Linger:     2 * time.Second,
+		Unattended: keepertest.Unattended,
 	}
 }
 
