@@ -747,35 +747,39 @@ func TestLookupNotedWrite(t *testing.T) {
 	}
 }
 
-// An agent nobody is attached to ends after Unattended; an attached
-// controller keeps it, and its detach starts the time anew.
+// An agent nobody is attached to ends Unattended after the last detach, not
+// earlier: neither while a controller is attached, nor by the time before it.
 func TestUnattended(t *testing.T) {
-	const bound = 2 * time.Second
-	dir, done := start(t, func(c *Config) { c.Unattended = bound })
-	c := attach(t, dir, 0)
-	time.Sleep(bound * 3 / 2)
-	if _, err := ReadExit(dir); err == nil {
-		t.Fatal("the agent ended with a controller attached")
-	}
-	c.Close()
-	time.Sleep(bound * 6 / 10)
-	left := time.Now()
-	attach(t, dir, 0).Close() // shorter than the keeper's look: only the epoch tells
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-		done <- nil // for the cleanup
-	case <-time.After(10 * time.Second):
-		t.Fatal("the keeper runs on")
-	}
-	e, err := ReadExit(dir)
-	if err != nil || e.Reason != "unattended" {
-		t.Fatalf("exit: %+v %v", e, err)
-	}
-	if d := e.Time.Sub(left); d < bound*8/10 {
-		t.Fatalf("ended %v after the detach, want about %v", d, bound)
+	const bound = time.Second
+	// The detach comes at different moments of the keeper's own waiting.
+	for _, attached := range []time.Duration{0, bound * 6 / 10, bound * 9 / 10, bound * 3 / 2} {
+		t.Run(attached.String(), func(t *testing.T) {
+			t.Parallel()
+			dir, done := start(t, func(c *Config) { c.Unattended = bound })
+			c := attach(t, dir, 0)
+			time.Sleep(attached)
+			if _, err := ReadExit(dir); err == nil {
+				t.Fatal("the agent ended with a controller attached")
+			}
+			left := time.Now()
+			c.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+				done <- nil // for the cleanup
+			case <-time.After(10 * time.Second):
+				t.Fatal("the keeper runs on")
+			}
+			e, err := ReadExit(dir)
+			if err != nil || e.Reason != "unattended" {
+				t.Fatalf("exit: %+v %v", e, err)
+			}
+			if d := e.Time.Sub(left); d < bound {
+				t.Fatalf("ended %v after the detach, want at least %v", d, bound)
+			}
+		})
 	}
 }
 

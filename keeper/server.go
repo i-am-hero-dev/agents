@@ -105,6 +105,7 @@ type keeper struct {
 	j        *journal
 	epoch    int64
 	ctl      *ctlConn
+	alone    time.Time // since when ctl is nil
 	cmds     map[string]*outcome
 	cmdOrder []string
 	running  bool // the agent has not been reaped
@@ -150,7 +151,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer errf.Close()
 
-	k := &keeper{cfg: cfg, j: j, cmds: map[string]*outcome{}, exited: make(chan struct{})}
+	k := &keeper{cfg: cfg, j: j, alone: time.Now(), cmds: map[string]*outcome{}, exited: make(chan struct{})}
 	k.queueCond = sync.NewCond(&k.mu)
 
 	sock := filepath.Join(cfg.Dir, fileSock)
@@ -253,8 +254,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	k.mu.Lock()
 	if k.ctl != nil {
-		k.ctl.close()
-		k.ctl = nil
+		k.dropCtlLocked()
 	}
 	k.mu.Unlock()
 	return ferr
@@ -325,8 +325,7 @@ func (k *keeper) record(r Record, out []byte) {
 
 func (k *keeper) forwardLocked(rec *Record) {
 	if k.ctl != nil && !k.ctl.send(message{T: "rec", Rec: rec}) {
-		k.ctl.close() // too slow: it re-attaches from its last seq
-		k.ctl = nil
+		k.dropCtlLocked() // too slow: it re-attaches from its last seq
 	}
 }
 
@@ -423,8 +422,7 @@ func (k *keeper) settleLocked(o *outcome, code, msg string) {
 				k.endAgentLocked("journal broken")
 			}
 			if k.ctl != nil {
-				k.ctl.close()
-				k.ctl = nil
+				k.dropCtlLocked()
 			}
 		} else {
 			k.forwardLocked(&rec)
@@ -464,8 +462,7 @@ func (k *keeper) finish(state *os.ProcessState, werr error) error {
 	} else {
 		ferr = errors.Join(ferr, fmt.Errorf("keeper: exit record: %w", err))
 		if k.ctl != nil {
-			k.ctl.close()
-			k.ctl = nil
+			k.dropCtlLocked()
 		}
 	}
 	k.mu.Unlock()
@@ -473,26 +470,31 @@ func (k *keeper) finish(state *os.ProcessState, werr error) error {
 	return ferr
 }
 
+// dropCtlLocked disconnects the controller. The time without one starts here.
+func (k *keeper) dropCtlLocked() {
+	k.ctl.close()
+	k.ctl, k.alone = nil, time.Now()
+}
+
 // watchAttended ends the agent when nobody was attached for cfg.Unattended.
-// The epoch tells of a controller that came and went between two looks.
 func (k *keeper) watchAttended() {
-	t := time.NewTicker(min(max(k.cfg.Unattended/10, time.Millisecond), time.Minute))
-	defer t.Stop()
-	alone, epoch := time.Now(), int64(0)
+	wait := k.cfg.Unattended
 	for {
 		select {
 		case <-k.exited:
 			return
-		case <-t.C:
+		case <-time.After(wait):
 		}
 		k.mu.Lock()
 		if !k.running { // it ended by itself; its output is still being read
 			k.mu.Unlock()
 			return
 		}
-		if k.ctl != nil || k.epoch != epoch {
-			alone, epoch = time.Now(), k.epoch
-		} else if time.Since(alone) >= k.cfg.Unattended {
+		wait = k.cfg.Unattended
+		if k.ctl == nil {
+			wait -= time.Since(k.alone)
+		}
+		if wait <= 0 {
 			k.endAgentLocked("unattended")
 			k.mu.Unlock()
 			return
@@ -680,7 +682,7 @@ func (k *keeper) attach(c *net.UnixConn, after int64) (*ctlConn, io.Reader, erro
 func (k *keeper) detach(ctl *ctlConn) {
 	k.mu.Lock()
 	if k.ctl == ctl {
-		k.ctl = nil
+		k.dropCtlLocked()
 	}
 	k.mu.Unlock()
 	ctl.close()
