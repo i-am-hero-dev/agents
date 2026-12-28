@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-12-28
+
 ### Added
 - Keeper: `Unattended` (`transport.Keeper`, `keeper.Config`, flag `-unattended`) ends the agent once no host was attached for that long. Without it, which stays the default, the agent of a host that never comes back runs on.
 
