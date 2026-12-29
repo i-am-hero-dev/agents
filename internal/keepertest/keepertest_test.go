@@ -28,6 +28,12 @@ func TestMain(m *testing.M) {
 // the agent's. A reaper ends what is left of both after the test.
 func startKeeper(t *testing.T, script string, flags ...string) (dir string, in *keeper.Info) {
 	t.Helper()
+	return startKeeperReady(t, keeper.WaitReady, script, flags...)
+}
+
+// startKeeperReady is startKeeper with another way to wait for the keeper.
+func startKeeperReady(t *testing.T, waitReady func(context.Context, string) (*keeper.Info, error), script string, flags ...string) (dir string, in *keeper.Info) {
+	t.Helper()
 	root, err := os.MkdirTemp("", "kt") // short: the path of a socket has a limit
 	if err != nil {
 		t.Fatal(err)
@@ -42,14 +48,14 @@ func startKeeper(t *testing.T, script string, flags ...string) (dir string, in *
 		t.Fatal(err)
 	}
 	go func() { _ = cmd.Wait() }()
+	tellAgent := armReaper(t, cmd.Process.Pid) // first: the agent may run although the wait fails
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	in, err = keeper.WaitReady(ctx, dir)
+	in, err = waitReady(ctx, dir)
 	if err != nil {
-		_ = cmd.Process.Kill()
 		t.Fatal(err)
 	}
-	armReaper(t, in)
+	tellAgent(in)
 	return dir, in
 }
 

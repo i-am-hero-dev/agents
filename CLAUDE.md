@@ -117,7 +117,8 @@ private names. Samples in tests and comments are invented: `acme`,
 - A test that starts a keeper process sets `Unattended: keepertest.Unattended`
   and calls `keepertest.Kill` in `t.Cleanup`: a killed test run has no cleanup.
   A test that stops or kills the keeper itself also needs a process outside it
-  that ends both (`armReaper` in `internal/keepertest`).
+  that ends both (`armReaper` in `internal/keepertest`), started before the test
+  waits for the keeper: the agent may run although that wait fails.
 - Keep infrastructure out of the SDK. New infra hooks = new seams (callbacks,
   interfaces, config), never a hard dependency.
 - Cost is read via `StreamEvent.Cost()` — current CLI emits `total_cost_usd`,
