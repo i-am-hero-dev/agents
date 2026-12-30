@@ -40,6 +40,8 @@ func startKeeperReady(t *testing.T, waitReady func(context.Context, string) (*ke
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	dir = filepath.Join(root, "k")
+	agentFile := filepath.Join(root, "agent") // for the reaper
+	script = `echo $$ > "` + agentFile + `"; ` + script
 	args := append([]string{"-dir", dir, "-linger", "10s", "-unattended", Unattended.String()}, flags...)
 	cmd := exec.Command(os.Args[0], append(args, "--", "/bin/sh", "-c", script)...)
 	cmd.Env = append(os.Environ(), "AGENTS_TEST_KEEPER=1")
@@ -48,7 +50,7 @@ func startKeeperReady(t *testing.T, waitReady func(context.Context, string) (*ke
 		t.Fatal(err)
 	}
 	go func() { _ = cmd.Wait() }()
-	tellAgent := armReaper(t, cmd.Process.Pid) // first: the agent may run although the wait fails
+	tellAgent := armReaper(t, cmd.Process.Pid, agentFile) // first: the agent may run although the wait fails
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	in, err = waitReady(ctx, dir)
@@ -156,8 +158,29 @@ func TestKill_LetsTheAgentEnd(t *testing.T) {
 // The agent ended and its end is recorded, but a child of it runs on and the
 // keeper hangs.
 func TestKill_WhatAnEndedAgentLeft(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "child")
-	dir, in := startKeeper(t, `sleep 300 >/dev/null 2>&1 </dev/null & echo $! > "`+file+`.tmp"; mv "`+file+`.tmp" "`+file+`"; exit 0`)
+	script, file := leavesAChild(t)
+	dir, in := startKeeper(t, script)
+	child := childLeft(t, dir, file)
+	signal(t, in.KeeperPID, syscall.SIGSTOP)
+	hold(t, child, in.KeeperPID)
+	Kill(t, dir)
+	bothGone(t, in)
+	if !wait(5*time.Second, func() bool { return gone(child) }) {
+		_ = syscall.Kill(child, syscall.SIGKILL)
+		t.Errorf("the child %d of the agent is still there", child)
+	}
+}
+
+// leavesAChild is a script that ends while a child of it, whose pid is in file, runs on.
+func leavesAChild(t *testing.T) (script, file string) {
+	t.Helper()
+	file = filepath.Join(t.TempDir(), "child")
+	return `sleep 300 >/dev/null 2>&1 </dev/null & echo $! > "` + file + `.tmp"; mv "` + file + `.tmp" "` + file + `"; exit 0`, file
+}
+
+// childLeft waits for the recorded end of such an agent and returns the pid of the child.
+func childLeft(t *testing.T, dir, file string) int {
+	t.Helper()
 	appears(t, file)
 	b, err := os.ReadFile(file)
 	if err != nil {
@@ -170,14 +193,7 @@ func TestKill_WhatAnEndedAgentLeft(t *testing.T) {
 	if !wait(10*time.Second, func() bool { _, err := keeper.ReadExit(dir); return err == nil }) {
 		t.Fatal("the end is not recorded")
 	}
-	signal(t, in.KeeperPID, syscall.SIGSTOP)
-	hold(t, child, in.KeeperPID)
-	Kill(t, dir)
-	bothGone(t, in)
-	if !wait(5*time.Second, func() bool { return gone(child) }) {
-		_ = syscall.Kill(child, syscall.SIGKILL)
-		t.Errorf("the child %d of the agent is still there", child)
-	}
+	return child
 }
 
 // The pid of an agent may belong to a process that started after it.

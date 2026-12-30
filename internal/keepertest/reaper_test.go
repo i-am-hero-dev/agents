@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	reaperEnv = "AGENTS_TEST_REAPER" // "<keeper pid> <keeper start, unix ns>"
+	reaperEnv = "AGENTS_TEST_REAPER" // "<keeper pid> <keeper start, unix ns> <the file with the agent's pid>"
 	holdEnv   = "AGENTS_TEST_HOLD"   // the file a fixture writes its pids to before it holds
 )
 
@@ -26,11 +26,11 @@ const (
 // the test ends or this test binary dies, at the latest after Unattended. These
 // tests stop or kill the keeper, so its own Unattended cannot do it. tellAgent
 // gives it the agent and starts that time anew; until then the agent is whatever
-// the keeper started.
-func armReaper(t *testing.T, keeperPID int) (tellAgent func(*keeper.Info)) {
+// the keeper started and the one that wrote its pid to agentFile.
+func armReaper(t *testing.T, keeperPID int, agentFile string) (tellAgent func(*keeper.Info)) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d %d", reaperEnv, keeperPID, time.Now().UnixNano()))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d %d %s", reaperEnv, keeperPID, time.Now().UnixNano(), agentFile))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // a signal to the group of the test spares it
 	stdin, err := cmd.StdinPipe()                        // the system closes it when this process dies
 	if err != nil {
@@ -55,7 +55,11 @@ func armReaper(t *testing.T, keeperPID int) (tellAgent func(*keeper.Info)) {
 func reap(args string) int {
 	var keeperPID, agent int
 	var keeperNS, agentNS int64
-	if _, err := fmt.Sscan(args, &keeperPID, &keeperNS); err != nil || keeperPID <= 1 {
+	f := strings.SplitN(args, " ", 3) // the path may have spaces
+	if len(f) != 3 {
+		return 2
+	}
+	if _, err := fmt.Sscan(f[0]+" "+f[1], &keeperPID, &keeperNS); err != nil || keeperPID <= 1 {
 		return 2
 	}
 	told, testGone := make(chan struct{}), make(chan struct{})
@@ -87,23 +91,46 @@ func reap(args string) int {
 	}
 	// A pid that runs but is younger belongs to another process.
 	keeperRuns := olderThan(keeperPID, time.Unix(0, keeperNS))
-	switch {
-	case known:
-		// The group of an agent that ended is what it left.
-		if agent > 1 && (gone(agent) || olderThan(agent, time.Unix(0, agentNS))) {
-			_ = syscall.Kill(-agent, syscall.SIGKILL)
+	var group int // the pid of the agent, which leads it
+	var started int64
+	if known {
+		group, started = agent, agentNS
+	} else {
+		if keeperRuns {
+			_ = syscall.Kill(keeperPID, syscall.SIGSTOP) // it starts nothing more
+			for _, pid := range children(keeperPID) {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL) // it may not lead its group yet
+			}
 		}
-	case keeperRuns:
-		_ = syscall.Kill(keeperPID, syscall.SIGSTOP) // it starts nothing more
-		for _, pid := range children(keeperPID) {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			_ = syscall.Kill(pid, syscall.SIGKILL) // it may not lead its group yet
-		}
+		// An agent that ended is no child of the keeper any more, nor is what it left.
+		group, started = writtenAgent(f[2])
+	}
+	// The group of an agent that ended is what it left.
+	if group > 1 && (gone(group) || olderThan(group, time.Unix(0, started))) {
+		_ = syscall.Kill(-group, syscall.SIGKILL)
 	}
 	if keeperRuns {
 		_ = syscall.Kill(keeperPID, syscall.SIGKILL)
 	}
 	return 0
+}
+
+// writtenAgent is the pid that the agent wrote to file as its first act, and when; 0
+// when it did not. The keeper makes each agent the leader of a group.
+func writtenAgent(file string) (pid int, ns int64) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return 0, 0
+	}
+	st, err := os.Stat(file)
+	if err != nil {
+		return 0, 0
+	}
+	if pid, err = strconv.Atoi(strings.TrimSpace(string(b))); err != nil {
+		return 0, 0
+	}
+	return pid, st.ModTime().UnixNano()
 }
 
 // hold stops here when TestReaper_TheTestBinaryIsKilled runs the fixture: it
@@ -139,6 +166,7 @@ func TestReaper_TheTestBinaryIsKilled(t *testing.T) {
 		"TestKill_AKeeperThatIsGone",
 		"TestKill_WhatAnEndedAgentLeft",
 		"TestReaper_TheKeeperIsNotReady/killed",
+		"TestReaper_TheKeeperIsNotReady/left_killed",
 	} {
 		t.Run(filepath.Base(name), func(t *testing.T) {
 			pids, kill := holdFixture(t, name)
@@ -173,16 +201,16 @@ func TestReaper_TheTestBinaryHangs(t *testing.T) {
 	}
 }
 
-// The agent runs, but the test does not get to know it: the wait for the keeper
-// fails. The test runs itself in a second process, which fails by design.
+// The agent runs, or it ended and left a child ("left"), but the test does not get to
+// know it: the wait for the keeper fails. The test runs itself in a second process, which fails by design.
 func TestReaper_TheKeeperIsNotReady(t *testing.T) {
-	for _, name := range []string{"runs", "hangs", "killed"} {
+	for _, name := range []string{"runs", "hangs", "killed", "left", "left_killed"} {
 		t.Run(name, func(t *testing.T) {
 			if os.Getenv(holdEnv) != "" {
 				notReady(t, name)
 				return
 			}
-			if name == "killed" {
+			if strings.HasSuffix(name, "killed") {
 				t.Skip("a fixture of TestReaper_TheTestBinaryIsKilled")
 			}
 			pids, _ := holdFixture(t, "TestReaper_TheKeeperIsNotReady/"+name)
@@ -197,6 +225,10 @@ func TestReaper_TheKeeperIsNotReady(t *testing.T) {
 }
 
 func notReady(t *testing.T, name string) {
+	if strings.HasPrefix(name, "left") {
+		notReadyLeft(t, name)
+		return
+	}
 	ready := filepath.Join(t.TempDir(), "ready")
 	startKeeperReady(t, func(ctx context.Context, dir string) (*keeper.Info, error) {
 		in, err := keeper.WaitReady(ctx, dir)
@@ -213,6 +245,23 @@ func notReady(t *testing.T, name string) {
 		tell(t, in.AgentPID, in.KeeperPID)
 		return nil, errors.New("forced: not ready")
 	}, `trap '' HUP; : > "`+ready+`"; exec sleep 300`)
+}
+
+// notReadyLeft fails, or is killed, after the end of the agent is recorded.
+func notReadyLeft(t *testing.T, name string) {
+	script, file := leavesAChild(t)
+	startKeeperReady(t, func(ctx context.Context, dir string) (*keeper.Info, error) {
+		in, err := keeper.WaitReady(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		child := childLeft(t, dir, file)
+		if name == "left_killed" {
+			hold(t, child, in.KeeperPID)
+		}
+		tell(t, child, in.KeeperPID)
+		return nil, errors.New("forced: not ready")
+	}, script)
 }
 
 // holdFixture runs one test of this package in a process of its own until it
