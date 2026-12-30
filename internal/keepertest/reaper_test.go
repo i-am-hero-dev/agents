@@ -224,6 +224,33 @@ func TestReaper_TheKeeperIsNotReady(t *testing.T) {
 	}
 }
 
+// An agent that cannot record its pid starts nothing: the reaper would not find it.
+func TestRecorded_NothingStartsWithoutThePid(t *testing.T) {
+	for name, writable := range map[string]bool{"recorded": true, "not recorded": false} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			agentFile, started := filepath.Join(dir, `a "$b" file`), filepath.Join(dir, "started")
+			if !writable {
+				if err := os.Mkdir(agentFile, 0o700); err != nil { // nothing can be written to a folder
+					t.Fatal(err)
+				}
+			}
+			args := recorded(agentFile, `: > "`+started+`"; exit 0`)
+			cmd := exec.Command(args[0], args[1:]...)
+			err := cmd.Run()
+			if (err == nil) != writable {
+				t.Errorf("the agent ended with %v", err)
+			}
+			if _, err := os.Stat(started); (err == nil) != writable {
+				t.Errorf("the script ran: %v, want %v", err == nil, writable)
+			}
+			if pid, _ := writtenAgent(agentFile); writable && pid != cmd.Process.Pid {
+				t.Errorf("recorded pid %d, want %d", pid, cmd.Process.Pid)
+			}
+		})
+	}
+}
+
 func notReady(t *testing.T, name string) {
 	if strings.HasPrefix(name, "left") {
 		notReadyLeft(t, name)

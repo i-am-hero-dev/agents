@@ -41,9 +41,8 @@ func startKeeperReady(t *testing.T, waitReady func(context.Context, string) (*ke
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	dir = filepath.Join(root, "k")
 	agentFile := filepath.Join(root, "agent") // for the reaper
-	script = `echo $$ > "` + agentFile + `"; ` + script
 	args := append([]string{"-dir", dir, "-linger", "10s", "-unattended", Unattended.String()}, flags...)
-	cmd := exec.Command(os.Args[0], append(args, "--", "/bin/sh", "-c", script)...)
+	cmd := exec.Command(os.Args[0], append(append(args, "--"), recorded(agentFile, script)...)...)
 	cmd.Env = append(os.Environ(), "AGENTS_TEST_KEEPER=1")
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -59,6 +58,12 @@ func startKeeperReady(t *testing.T, waitReady func(context.Context, string) (*ke
 	}
 	tellAgent(in)
 	return dir, in
+}
+
+// recorded is the command of an agent that runs the script only after it wrote its pid to
+// agentFile: the reaper could not find what an agent without that leaves.
+func recorded(agentFile, script string) []string {
+	return []string{"/bin/sh", "-c", `echo $$ > "$1" || exit 1; ` + script, "sh", agentFile}
 }
 
 // startLasting starts a keeper with an agent that outlives it: the system sends
