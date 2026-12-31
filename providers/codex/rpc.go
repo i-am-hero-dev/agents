@@ -37,6 +37,8 @@ type rpc struct {
 	lost  func() bool   // the log stopped taking events: dispatch nothing more
 	spent time.Duration // dispatching, without the dispatch that runs now
 	since time.Time     // start of the dispatch that runs now, zero between them
+	// left is closed once the call that its caller gave up on is over, see settle.
+	left chan struct{}
 }
 
 // callLimit is how long the daemon has to answer.
@@ -72,6 +74,9 @@ func newRPC(s *socket, read func(message, json.RawMessage), closed func(error), 
 			c.spent += time.Since(c.since)
 			c.since = time.Time{}
 			c.mu.Unlock()
+			if c.lost != nil && c.lost() { // it was lost on this one: close now, not at the next
+				return
+			}
 		}
 	}()
 	return c
@@ -120,14 +125,11 @@ func (c *rpc) call(ctx context.Context, method string, params any, apply func(js
 		return err
 	}
 	c.mu.Unlock()
-	late := false // the reply is still applied when it comes
-	defer func() {
-		if !late {
-			c.mu.Lock()
-			delete(c.pending, key)
-			c.mu.Unlock()
-		}
-	}()
+	forget := func() {
+		c.mu.Lock()
+		delete(c.pending, key)
+		c.mu.Unlock()
+	}
 	writing, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
 	start, held := time.Now(), c.heldUp()
@@ -135,29 +137,65 @@ func (c *rpc) call(ctx context.Context, method string, params any, apply func(js
 		if !c.keeps || !errors.Is(err, errNotSent) {
 			_ = c.s.Close()
 		}
+		forget()
 		return err
 	}
+	err, over := c.await(ctx.Done(), method, done, start, held)
+	switch {
+	case over:
+		forget()
+		return err
+	case !c.keeps:
+		_ = c.s.Close() // outcome may be unknown; recover through a snapshot
+		forget()
+	default:
+		// The reply is still applied when it comes, and the daemon's time still runs.
+		left := make(chan struct{})
+		c.left = left
+		go func() {
+			defer close(left)
+			defer forget()
+			c.await(nil, method, done, start, held)
+		}()
+	}
+	return ctx.Err()
+}
+
+// settle waits for the reply of a call that was given up, so that the state is what the
+// daemon's is. Callers make one call at a time.
+func (c *rpc) settle(ctx context.Context) error {
+	if c == nil || c.left == nil {
+		return nil
+	}
+	select {
+	case <-c.left:
+		c.left = nil
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// await waits for a reply until the daemon's time is over, which closes the connection;
+// over is false when stop came first. Time that the hook holds the reader is not counted.
+func (c *rpc) await(stop <-chan struct{}, method string, done <-chan error, start time.Time, held time.Duration) (err error, over bool) {
 	limit := time.NewTimer(callLimit)
 	defer limit.Stop()
 	for {
 		select {
 		case err := <-done:
-			return err
+			return err, true
 		case <-limit.C:
-			// The daemon's time does not run while the hook holds the reader.
 			if left := callLimit - time.Since(start) + c.heldUp() - held; left > 0 {
 				limit.Reset(left)
 				continue
 			}
 			_ = c.s.Close() // outcome may be unknown; recover through a snapshot
-			return context.DeadlineExceeded
-		case <-ctx.Done():
-			if late = c.keeps; !late {
-				_ = c.s.Close()
-			}
-			return ctx.Err()
+			return context.DeadlineExceeded, true
+		case <-stop:
+			return nil, false
 		case <-c.done:
-			return fmt.Errorf("codex: connection lost awaiting %s", method)
+			return fmt.Errorf("codex: connection lost awaiting %s", method), true
 		}
 	}
 }

@@ -89,3 +89,11 @@ func TestKeep_ReservationFails(t *testing.T) {
 		t.Fatalf("history %d, %v, Err %v", len(events), err, l.Err())
 	}
 }
+
+func TestNotKept_AHookThatPanics(t *testing.T) {
+	l := NewEventLog(0, 0)
+	l.Keep(func(context.Context, Event) error { panic("boom") }, 20*time.Millisecond, nil)
+	if e := l.Append(Event{Kind: EventText}); e.Seq != 0 || !errors.Is(l.Err(), ErrNotKept) {
+		t.Fatalf("seq %d, err %v", e.Seq, l.Err())
+	}
+}

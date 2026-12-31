@@ -126,7 +126,7 @@ func (s *Session) attach(ctx context.Context) error {
 		return err
 	}
 	if current != nil {
-		return nil
+		return current.settle(ctx)
 	}
 	var opts []func(*rpc)
 	dial, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -268,7 +268,7 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 	s.mu.Unlock()
 	locked = false
 	err = s.deliver(ctx, c, method, threadID, turnID, input, text)
-	if err != nil && method == "turn/steer" && s.turnOver(c, turnID, err) {
+	if err != nil && method == "turn/steer" && s.turnOver(ctx, c, turnID, err) {
 		// It ended while the message was kept, before the reader could say so.
 		err = s.deliver(ctx, c, "turn/start", threadID, "", input, text)
 	}
@@ -279,15 +279,32 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 }
 
 // turnOver: the daemon refused a steer and the turn it was for is not running any more.
-func (s *Session) turnOver(c *rpc, turnID string, err error) bool {
+// The turn's end may come just after the refusal, as for interrupt.
+func (s *Session) turnOver(ctx context.Context, c *rpc, turnID string, err error) bool {
 	var rejected *rpcError
 	if s.config.Keep == nil || !errors.As(err, &rejected) || rejected.Code != -32600 {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.rpc == c && s.turnID != turnID && s.state == agent.StateLive
+	giveUp := time.After(steerWait)
+	for {
+		s.mu.Lock()
+		same, over := s.rpc == c && s.turnID == turnID, s.rpc == c && s.state == agent.StateLive
+		s.mu.Unlock()
+		if !same {
+			return over
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-giveUp:
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
+
+// steerWait is how long a refused steer waits to hear that its turn ended.
+const steerWait = 5 * time.Second
 
 // deliver asks the daemon to take a message, as a new turn or into turnID.
 func (s *Session) deliver(ctx context.Context, c *rpc, method, threadID, turnID string, input []map[string]any, text string) error {
@@ -319,6 +336,9 @@ func (s *Session) deliver(ctx context.Context, c *rpc, method, threadID, turnID 
 func (s *Session) Interrupt(ctx context.Context) error {
 	s.ops.Lock()
 	defer s.ops.Unlock()
+	if err := s.settle(ctx); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	c, threadID, turnID, state := s.rpc, s.threadID, s.turnID, s.state
 	s.mu.Unlock()
@@ -331,18 +351,30 @@ func (s *Session) Interrupt(ctx context.Context) error {
 	if c == nil || turnID == "" {
 		return errors.New("codex: active turn unavailable")
 	}
-	return s.interrupt(ctx, c, threadID, turnID)
+	if err := s.interrupt(ctx, c, threadID, turnID); err != nil {
+		return errors.Join(s.log.Err(), err)
+	}
+	return nil
+}
+
+// settle waits for the reply of a call that its caller gave up on. Callers hold ops.
+func (s *Session) settle(ctx context.Context) error {
+	s.mu.Lock()
+	c := s.rpc
+	s.mu.Unlock()
+	return c.settle(ctx)
 }
 
 // A newly accepted turn may become interruptible just after the RPC
 // acknowledgment; a completed turn may send its terminal event just after
 // the same error. Retry only the explicit rejection for this same turn.
 func (s *Session) interrupt(ctx context.Context, c *rpc, threadID, turnID string) error {
-	retry, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if s.config.Keep == nil {
-		ctx = retry
+	if s.config.Keep == nil { // one limit for the calls and the retries
+		limited, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ctx = limited
 	}
+	var giveUp <-chan time.Time // from the first rejection on
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	params := map[string]string{"threadId": threadID, "turnId": turnID}
@@ -358,8 +390,13 @@ func (s *Session) interrupt(ctx context.Context, c *rpc, threadID, turnID string
 		if !sameTurn {
 			return nil
 		}
+		if giveUp == nil {
+			giveUp = time.After(5 * time.Second)
+		}
 		select {
-		case <-retry.Done():
+		case <-ctx.Done():
+			return err
+		case <-giveUp:
 			return err
 		case <-tick.C:
 		}
@@ -421,6 +458,17 @@ func (s *Session) Stop(ctx context.Context) error {
 }
 
 func (s *Session) stop(ctx context.Context) error {
+	err := s.stopAttached(ctx)
+	if err != nil && s.log.Err() != nil { // lost while it stopped
+		return errors.Join(s.endLost(), err)
+	}
+	return err
+}
+
+func (s *Session) stopAttached(ctx context.Context) error {
+	if err := s.settle(ctx); err != nil && s.log.Err() == nil {
+		return err
+	}
 	s.mu.Lock()
 	c, id, turnID, state := s.rpc, s.threadID, s.turnID, s.state
 	s.mu.Unlock()

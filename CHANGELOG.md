@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `EventLog.Keep` gives every event to a hook before anybody can read it, so a caller can write it somewhere durable. The hook gets a context that ends with its patience (a minute by default and at most), which also covers the seq reservation. When it fails or does not return in that time the log shows nothing more and `Err` wraps `ErrNotKept`. Without a hook nothing changes.
-- Codex: `Config.Keep` and `Config.KeepPatience`. A session whose events cannot be kept interrupts its turn and ends.
+- Codex: `Config.Keep` and `Config.KeepPatience`. A session whose events cannot be kept interrupts its turn and ends. While the hook holds up the daemon's output, calls keep their connection, and a message whose turn ended meanwhile starts a new one.
 
 ## [0.0.15] - 2026-12-28
 

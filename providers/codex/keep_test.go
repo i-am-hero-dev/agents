@@ -28,6 +28,14 @@ type keepDaemon struct {
 	started     chan struct{} // a turn/start came
 	// endBeforeSteer: the turn is over when a steer arrives, and it is refused.
 	endBeforeSteer bool
+	// endAfterRefusal sends the turn's end after the refusal of the steer, not before it.
+	endAfterRefusal bool
+	// askAfterDelta follows a delta with a request that the session would refuse.
+	askAfterDelta bool
+	answered      chan struct{} // the session replied to such a request
+	silent        string        // a method whose first request gets no reply
+	mute          chan struct{}
+	deltaOnSilent bool // that method brings a delta instead
 }
 
 func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
@@ -37,7 +45,8 @@ func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 2), interrupted: make(chan string, 2), started: make(chan struct{}, 2)}
+	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2), started: make(chan struct{}, 2), answered: make(chan struct{}, 2), mute: make(chan struct{}, 1)}
+	d.mute <- struct{}{}
 	for _, o := range opts {
 		o(&d)
 	}
@@ -87,6 +96,9 @@ func (d keepDaemon) serve(conn net.Conn) {
 		select {
 		case <-d.delta:
 			send(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thread", "turnId": "turn", "itemId": "i", "delta": "x"}})
+			if d.askAfterDelta {
+				send(map[string]any{"id": 900, "method": "item/tool/call", "params": map[string]any{"threadId": "thread"}})
+			}
 		case m, open := <-requests:
 			if !open {
 				return
@@ -94,14 +106,32 @@ func (d keepDaemon) serve(conn net.Conn) {
 			if m["id"] == nil {
 				continue
 			}
+			if m["method"] == nil {
+				d.answered <- struct{}{}
+				continue
+			}
+			if m["method"] == d.silent && len(d.mute) > 0 {
+				<-d.mute
+				if d.deltaOnSilent {
+					d.delta <- struct{}{}
+				}
+				continue
+			}
 			result := map[string]any{}
 			switch m["method"] {
 			case "thread/resume":
 				result["thread"] = map[string]any{"id": "thread", "turns": []any{map[string]any{"id": "turn", "status": "inProgress"}}}
 			case "turn/steer":
-				if d.endBeforeSteer {
-					send(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": "completed"}}})
+				if d.endBeforeSteer || d.endAfterRefusal {
+					end := map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": "completed"}}}
+					if d.endBeforeSteer {
+						send(end)
+					}
 					send(map[string]any{"id": m["id"], "error": map[string]any{"code": -32600, "message": "no active turn to steer"}})
+					if d.endAfterRefusal {
+						time.Sleep(100 * time.Millisecond)
+						send(end)
+					}
 					continue
 				}
 			case "turn/start":
@@ -111,6 +141,14 @@ func (d keepDaemon) serve(conn net.Conn) {
 				d.interrupted <- m["params"].(map[string]any)["turnId"].(string)
 			}
 			send(map[string]any{"id": m["id"], "result": result})
+			if m["method"] == "turn/interrupt" || m["method"] == "turn/start" {
+				// A turn ends at once, so that Close does not wait for it.
+				id := "turn"
+				if m["method"] == "turn/start" {
+					id = "next"
+				}
+				send(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": "thread", "turn": map[string]any{"id": id, "status": "completed"}}})
+			}
 		}
 	}
 }
@@ -153,7 +191,7 @@ func TestSessionEndsWhenAnEventCannotBeKept(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			d := startKeepDaemon(t)
+			d := startKeepDaemon(t, func(d *keepDaemon) { d.askAfterDelta = true })
 			calls := 0
 			var s *Session
 			s, err := Open(Config{ID: "test", Cwd: t.TempDir(), Socket: d.socket, ThreadID: "thread", KeepPatience: 50 * time.Millisecond,
@@ -177,8 +215,14 @@ func TestSessionEndsWhenAnEventCannotBeKept(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			} else {
+				s.ops.Lock() // keeps the connection open: the request behind the delta could be answered
 				d.delta <- struct{}{}
-				d.delta <- struct{}{} // queued behind the loss: never dispatched
+				select {
+				case <-d.answered:
+					t.Error("a request was dispatched after the loss")
+				case <-time.After(200 * time.Millisecond):
+				}
+				s.ops.Unlock()
 			}
 			select {
 			case turn := <-d.interrupted:

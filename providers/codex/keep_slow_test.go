@@ -3,8 +3,6 @@ package codex
 import (
 	"context"
 	"errors"
-	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -93,22 +91,19 @@ func TestKeep_ACallerThatGivesUp(t *testing.T) {
 	nextText(t, ctx, s, d)
 }
 
-// The daemon ends the turn while the message is kept: nothing is read until it is, and the
-// message then starts a turn.
+// The reader applies what it reads under the session lock, so holding it while Sent is kept
+// keeps the turn from changing under the message.
 func TestKeep_NothingIsReadWhileSentIsKept(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	d := startKeepDaemon(t, func(d *keepDaemon) { d.endBeforeSteer = true })
-	var mu sync.Mutex
-	var kept []agent.EventKind
-	s := slowKeep(t, ctx, d, func(e agent.Event) {
-		if e.Kind == agent.EventSent {
-			d.delta <- struct{}{}
-			time.Sleep(200 * time.Millisecond)
+	d := startKeepDaemon(t)
+	var s *Session
+	free := false
+	s = slowKeep(t, ctx, d, func(e agent.Event) {
+		if e.Kind == agent.EventSent && s.mu.TryLock() {
+			free = true
+			s.mu.Unlock()
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		kept = append(kept, e.Kind)
 	})
 	if err := s.Attach(ctx); err != nil {
 		t.Fatal(err)
@@ -116,15 +111,88 @@ func TestKeep_NothingIsReadWhileSentIsKept(t *testing.T) {
 	if err := s.Send(ctx, "more"); err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	sent := slices.Index(kept, agent.EventSent)
-	if sent < 0 || slices.Index(kept, agent.EventText) < sent || !slices.Contains(kept[sent:], agent.EventTurnEnd) {
-		t.Fatalf("kept %v", kept)
+	if free {
+		t.Fatal("the reader could take a message in while Sent was kept")
 	}
-	select {
-	case <-d.started:
-	default:
-		t.Fatal("the message did not start a turn")
+}
+
+// The turn ends before the steer reaches the daemon: the message then starts a turn.
+func TestKeep_ARefusedSteerStartsATurn(t *testing.T) {
+	for name, order := range map[string]func(*keepDaemon){
+		"the end before the refusal": func(d *keepDaemon) { d.endBeforeSteer = true },
+		"the end after the refusal":  func(d *keepDaemon) { d.endAfterRefusal = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			d := startKeepDaemon(t, order)
+			s := slowKeep(t, ctx, d, func(agent.Event) {})
+			if err := s.Attach(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Send(ctx, "more"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-d.started:
+			default:
+				t.Fatal("the message did not start a turn")
+			}
+		})
+	}
+}
+
+// A daemon that never answers a call that was given up still loses the connection.
+func TestKeep_AGivenUpCallKeepsItsLimit(t *testing.T) {
+	shortCallLimit(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := startKeepDaemon(t, func(d *keepDaemon) { d.silent = "turn/steer" })
+	s := slowKeep(t, ctx, d, func(agent.Event) {})
+	if err := s.Attach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	brief, stop := context.WithTimeout(ctx, callLimit/4)
+	defer stop()
+	if err := s.Send(brief, "more"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send = %v", err)
+	}
+	for s.State() != agent.StateIdle {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("still attached, state %s", s.State())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// The log gives up while Interrupt or Stop waits for its reply.
+func TestKeep_ALossWhileStoppingIsNamed(t *testing.T) {
+	for name, stop := range map[string]func(context.Context, *Session) error{
+		"Interrupt": func(ctx context.Context, s *Session) error { return s.Interrupt(ctx) },
+		"Stop":      func(ctx context.Context, s *Session) error { return s.Stop(ctx) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			d := startKeepDaemon(t, func(d *keepDaemon) { d.silent, d.deltaOnSilent = "turn/interrupt", true })
+			s, err := Open(Config{ID: "test", Cwd: t.TempDir(), Socket: d.socket, ThreadID: "thread", KeepPatience: 50 * time.Millisecond,
+				Keep: func(_ context.Context, e agent.Event) error {
+					if e.Kind == agent.EventText {
+						return errors.New("disk full")
+					}
+					return nil
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			if err := s.Attach(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := stop(ctx, s); !errors.Is(err, agent.ErrNotKept) {
+				t.Fatalf("%s = %v", name, err)
+			}
+		})
 	}
 }

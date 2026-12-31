@@ -114,7 +114,14 @@ func (k *keeping) try(op func(context.Context) error) error {
 	var last error
 	for wait := keepFirstWait; ; wait = min(2*wait, keepMaxWait) {
 		done := make(chan error, 1)
-		go func() { done <- op(ctx) }()
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					done <- fmt.Errorf("the hook panicked: %v", r)
+				}
+			}()
+			done <- op(ctx)
+		}()
 		select {
 		case err := <-done:
 			if err == nil && ctx.Err() == nil {

@@ -80,7 +80,8 @@ func (s *Session) handle(msg message, raw json.RawMessage) {
 	}
 	s.mu.Lock()
 	c := s.rpc
-	if c == nil || s.state == agent.StateIdle || p.ThreadID != s.threadID {
+	// The log may have stopped while this message waited for the lock.
+	if c == nil || s.state == agent.StateIdle || p.ThreadID != s.threadID || s.log.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
