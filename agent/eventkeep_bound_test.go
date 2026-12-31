@@ -97,3 +97,19 @@ func TestNotKept_AHookThatPanics(t *testing.T) {
 		t.Fatalf("seq %d, err %v", e.Seq, l.Err())
 	}
 }
+
+func TestKeepTime(t *testing.T) {
+	log := NewEventLog(0, 0)
+	var during time.Duration
+	log.Keep(func(context.Context, Event) error {
+		time.Sleep(20 * time.Millisecond)
+		during = log.KeepTime()
+		return nil
+	}, 0, nil)
+	log.Append(Event{Kind: EventText})
+	after := log.KeepTime()
+	time.Sleep(20 * time.Millisecond)
+	if during < 20*time.Millisecond || after < during || log.KeepTime() != after {
+		t.Fatalf("during %v, after %v, later %v", during, after, log.KeepTime())
+	}
+}

@@ -38,7 +38,7 @@ type Config struct {
 	MCPServers map[string]MCPServer
 	// Keep, when set, sees every event of the session before the log shows it
 	// (see agent.EventLog.Keep). While it runs or fails, the session takes no
-	// more of the daemon's output and its calls wait. After KeepPatience (0 or
+	// further message of the daemon and its calls wait. After KeepPatience (0 or
 	// more than a minute: one minute) it interrupts the turn and ends, StateFailed, with an error
 	// wrapping agent.ErrNotKept.
 	Keep         func(context.Context, agent.Event) error `json:"-"`
@@ -126,7 +126,18 @@ func (s *Session) attach(ctx context.Context) error {
 		return err
 	}
 	if current != nil {
-		return current.settle(ctx)
+		if err := current.settle(ctx); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		// A late reply may have refused the thread or ended the subscription.
+		attached := s.rpc == current && s.state != agent.StateIdle && !current.revoked.Load()
+		s.mu.Unlock()
+		if attached {
+			return nil
+		}
+		s.disconnect(agent.StateIdle)
+		<-current.done
 	}
 	var opts []func(*rpc)
 	dial, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -135,7 +146,9 @@ func (s *Session) attach(ctx context.Context) error {
 		ctx = dial // one limit for the whole attach
 	} else {
 		// The hook may take longer than that; each call still limits the daemon.
-		opts = append(opts, func(c *rpc) { c.keeps, c.lost = true, func() bool { return s.log.Err() != nil } })
+		opts = append(opts, func(c *rpc) {
+			c.keeps, c.lost, c.heldUp = true, func() bool { return s.log.Err() != nil }, s.log.KeepTime
+		})
 	}
 	conn, err := dialSocket(dial, s.config.Socket)
 	if err != nil {
@@ -145,6 +158,7 @@ func (s *Session) attach(ctx context.Context) error {
 	c := newRPC(conn, s.handle, s.disconnected, opts...)
 	s.rpc = c
 	s.mu.Unlock()
+	// ok also when the caller gave up and the reply is still to be applied.
 	ok := false
 	defer func() {
 		if !ok {
@@ -173,7 +187,7 @@ func (s *Session) attach(ctx context.Context) error {
 			params["config"] = mcpConfig(s.config.MCPServers)
 		}
 	}
-	err = c.call(ctx, method, params, func(raw json.RawMessage) error {
+	apply := func(raw json.RawMessage) error {
 		var response struct {
 			Thread struct {
 				ID     string
@@ -194,6 +208,9 @@ func (s *Session) attach(ctx context.Context) error {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.rpc != c {
+			return errRevoked
+		}
 		s.state, s.threadID = agent.StateLive, thread.ID
 		s.turnID = ""
 		s.turnText = ""
@@ -211,8 +228,11 @@ func (s *Session) attach(ctx context.Context) error {
 		}
 		s.log.Append(agent.Event{Kind: agent.EventStarted, Resumed: id != ""})
 		return nil
-	})
+	}
+	err = c.call(ctx, method, params, apply)
 	if err != nil {
+		// Only a call that was given up leaves left set: its reply is still applied.
+		ok = c.left != nil
 		var rpcErr *rpcError
 		if id != "" && errors.As(err, &rpcErr) && rpcErr.Code == -32600 &&
 			strings.HasPrefix(rpcErr.Message, "no rollout found for thread id ") {
@@ -261,7 +281,9 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 		}
 		method = "turn/steer"
 	}
+	c.gate.Lock()
 	s.log.Append(agent.Event{Kind: agent.EventSent, Text: text})
+	c.gate.Unlock()
 	if err := s.log.Err(); err != nil {
 		return err // a message that nobody can see is not sent
 	}
@@ -285,18 +307,21 @@ func (s *Session) turnOver(ctx context.Context, c *rpc, turnID string, err error
 	if s.config.Keep == nil || !errors.As(err, &rejected) || rejected.Code != -32600 {
 		return false
 	}
-	giveUp := time.After(steerWait)
+	start, held := time.Now(), c.heldUp()
 	for {
+		// The reader keeps the turn's end under mu, so here it is kept or lost.
 		s.mu.Lock()
-		same, over := s.rpc == c && s.turnID == turnID, s.rpc == c && s.state == agent.StateLive
+		same := s.rpc == c && s.turnID == turnID
+		over := s.rpc == c && s.state == agent.StateLive && s.log.Err() == nil
 		s.mu.Unlock()
 		if !same {
 			return over
 		}
+		if time.Since(start)-(c.heldUp()-held) > steerWait {
+			return false
+		}
 		select {
 		case <-ctx.Done():
-			return false
-		case <-giveUp:
 			return false
 		case <-time.After(20 * time.Millisecond):
 		}
@@ -304,7 +329,10 @@ func (s *Session) turnOver(ctx context.Context, c *rpc, turnID string, err error
 }
 
 // steerWait is how long a refused steer waits to hear that its turn ended.
-const steerWait = 5 * time.Second
+var steerWait = 5 * time.Second
+
+// closeLimit is how long Close gives the daemon to end the turn and the subscription.
+var closeLimit = 5 * time.Second
 
 // deliver asks the daemon to take a message, as a new turn or into turnID.
 func (s *Session) deliver(ctx context.Context, c *rpc, method, threadID, turnID string, input []map[string]any, text string) error {
@@ -322,6 +350,9 @@ func (s *Session) deliver(ctx context.Context, c *rpc, method, threadID, turnID 
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.rpc != c {
+			return errRevoked // Detach or Close came before the reply
+		}
 		if method == "turn/start" {
 			if response.Turn.ID == "" {
 				return errors.New("codex: turn/start omitted turn ID")
@@ -419,12 +450,7 @@ func (s *Session) disconnect(state agent.State) {
 	s.mu.Lock()
 	c := s.rpc
 	s.rpc = nil
-	s.state = state
-	s.turnID = ""
-	s.turnText = ""
-	clear(s.textItems)
-	clear(s.pending)
-	s.approvalOrder = nil
+	s.clearConnection(state)
 	s.mu.Unlock()
 	if c != nil {
 		_ = c.s.Close()
@@ -440,12 +466,7 @@ func (s *Session) disconnected(err error) {
 	}
 	attached := s.state == agent.StateLive || s.state == agent.StateBusy
 	s.rpc = nil
-	s.turnID = ""
-	s.turnText = ""
-	clear(s.textItems)
-	clear(s.pending)
-	s.approvalOrder = nil
-	s.state = agent.StateIdle
+	s.clearConnection(agent.StateIdle)
 	if attached {
 		s.log.Append(agent.Event{Kind: agent.EventExited, Err: err.Error()})
 	}
@@ -509,13 +530,37 @@ func (s *Session) stopAttached(ctx context.Context) error {
 			}
 		}
 	}
-	if err := c.call(ctx, "thread/unsubscribe", params, nil); err != nil {
+	// Applied also when it comes after the caller gave up: the daemon sends nothing more.
+	err := c.call(ctx, "thread/unsubscribe", params, func(json.RawMessage) error {
+		c.revoked.Store(true)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.rpc == c {
+			s.clearConnection(agent.StateIdle)
+			s.log.Append(agent.Event{Kind: agent.EventStopped})
+			s.log.Append(agent.Event{Kind: agent.EventExited})
+		}
+		return nil
+	})
+	// Once the daemon agreed, the two events are kept whatever became of the caller's time.
+	if err != nil && !c.revoked.Load() {
 		return err
 	}
+	<-c.done
 	s.disconnect(agent.StateIdle)
-	s.log.Append(agent.Event{Kind: agent.EventStopped})
-	s.log.Append(agent.Event{Kind: agent.EventExited})
 	return s.log.Err()
+}
+
+var errRevoked = errors.New("codex: the connection was given up")
+
+// clearConnection forgets what the connection was for. Callers hold mu.
+func (s *Session) clearConnection(state agent.State) {
+	s.state = state
+	s.turnID = ""
+	s.turnText = ""
+	clear(s.textItems)
+	clear(s.pending)
+	s.approvalOrder = nil
 }
 
 func (s *Session) Close() error {
@@ -524,7 +569,7 @@ func (s *Session) Close() error {
 	// Wait out a hook that is being retried, so that the time below is for the daemon.
 	s.mu.Lock()
 	s.mu.Unlock() //nolint:staticcheck // the lock is only waited for
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), closeLimit)
 	defer cancel()
 	err := s.stop(ctx)
 	s.disconnect(agent.StateClosed)

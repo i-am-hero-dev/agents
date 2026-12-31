@@ -56,6 +56,9 @@ type EventLog struct {
 	keepMu  sync.Mutex
 	keeping *keeping
 	notKept error
+	// The time spent keeping, see KeepTime.
+	kept      time.Duration
+	keptSince time.Time
 }
 
 // NewEventLog keeps at most maxCount events and about maxBytes of them

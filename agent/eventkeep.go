@@ -63,9 +63,22 @@ func (l *EventLog) hook() *keeping {
 	return l.keeping
 }
 
+// KeepTime is how long the log has spent keeping events, the one it keeps now
+// included. A caller with a deadline for something that waits behind an Append
+// can give it that time on top.
+func (l *EventLog) KeepTime() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.keptSince.IsZero() {
+		return l.kept
+	}
+	return l.kept + time.Since(l.keptSince)
+}
+
 // keepLocked reserves e's seq and gives e to the hook, without mu meanwhile;
 // false when e must not be shown. Callers hold mu and keepMu.
 func (l *EventLog) keepLocked(k *keeping, e Event) bool {
+	l.keptSince = time.Now()
 	l.mu.Unlock()
 	err := k.try(func(ctx context.Context) error {
 		if err := l.reserveKept(e.Seq); err != nil {
@@ -77,6 +90,7 @@ func (l *EventLog) keepLocked(k *keeping, e Event) bool {
 		return k.keep(ctx, e)
 	})
 	l.mu.Lock()
+	l.kept, l.keptSince = l.kept+time.Since(l.keptSince), time.Time{}
 	if err == nil {
 		return true
 	}

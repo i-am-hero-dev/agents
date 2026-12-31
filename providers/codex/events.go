@@ -88,7 +88,11 @@ func (s *Session) handle(msg message, raw json.RawMessage) {
 	e := agent.Event{Kind: agent.EventOther, Raw: raw}
 	if len(msg.ID) > 0 && msg.Method != "item/commandExecution/requestApproval" && msg.Method != "item/fileChange/requestApproval" {
 		s.log.Append(e)
+		lost := s.log.Err() != nil
 		s.mu.Unlock()
+		if lost {
+			return // no answer to what nobody can see
+		}
 		// Fail unsupported interactive requests promptly without granting anything.
 		if err := c.write(context.Background(), map[string]any{"id": msg.ID, "error": map[string]any{"code": -32601, "message": "unsupported server request"}}); err != nil {
 			_ = c.s.Close()
@@ -245,7 +249,9 @@ func (s *Session) Approve(ctx context.Context, id string, d agent.Decision) erro
 			a.outcome = outcome
 		}
 		if a.resolved {
+			c.gate.Lock()
 			s.finishApproval(id)
+			c.gate.Unlock()
 		}
 	}
 	s.mu.Unlock()

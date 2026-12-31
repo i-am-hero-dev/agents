@@ -36,6 +36,14 @@ type keepDaemon struct {
 	silent        string        // a method whose first request gets no reply
 	mute          chan struct{}
 	deltaOnSilent bool // that method brings a delta instead
+	idle          bool // the thread has no running turn
+	// deltaBeforeEnd: output comes between the refusal of a steer and the turn's end.
+	deltaBeforeEnd bool
+	steered        chan struct{} // a turn/steer came
+	late           string        // a method whose first request is answered only after release
+	refuse         bool          // and that answer is an error
+	once           chan struct{}
+	release        chan struct{}
 }
 
 func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
@@ -45,7 +53,8 @@ func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2), started: make(chan struct{}, 2), answered: make(chan struct{}, 2), mute: make(chan struct{}, 1)}
+	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2), started: make(chan struct{}, 2), answered: make(chan struct{}, 2), mute: make(chan struct{}, 1), steered: make(chan struct{}, 2), release: make(chan struct{}), once: make(chan struct{}, 1)}
+	d.once <- struct{}{}
 	d.mute <- struct{}{}
 	for _, o := range opts {
 		o(&d)
@@ -92,8 +101,24 @@ func (d keepDaemon) serve(conn net.Conn) {
 			requests <- m
 		}
 	}()
+	var held map[string]any // the reply that waits for release
+	var release chan struct{}
+	reply := func(v map[string]any, method any) {
+		if method == d.late && len(d.once) > 0 {
+			<-d.once
+			if d.refuse {
+				v = map[string]any{"id": v["id"], "error": map[string]any{"code": -32600, "message": "refused"}}
+			}
+			held, release = v, d.release
+			return
+		}
+		send(v)
+	}
 	for {
 		select {
+		case <-release:
+			send(held)
+			release = nil
 		case <-d.delta:
 			send(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thread", "turnId": "turn", "itemId": "i", "delta": "x"}})
 			if d.askAfterDelta {
@@ -120,8 +145,13 @@ func (d keepDaemon) serve(conn net.Conn) {
 			result := map[string]any{}
 			switch m["method"] {
 			case "thread/resume":
-				result["thread"] = map[string]any{"id": "thread", "turns": []any{map[string]any{"id": "turn", "status": "inProgress"}}}
+				turns := []any{map[string]any{"id": "turn", "status": "inProgress"}}
+				if d.idle {
+					turns = nil
+				}
+				result["thread"] = map[string]any{"id": "thread", "turns": turns}
 			case "turn/steer":
+				d.steered <- struct{}{}
 				if d.endBeforeSteer || d.endAfterRefusal {
 					end := map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": "completed"}}}
 					if d.endBeforeSteer {
@@ -129,7 +159,11 @@ func (d keepDaemon) serve(conn net.Conn) {
 					}
 					send(map[string]any{"id": m["id"], "error": map[string]any{"code": -32600, "message": "no active turn to steer"}})
 					if d.endAfterRefusal {
-						time.Sleep(100 * time.Millisecond)
+						if d.deltaBeforeEnd {
+							send(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thread", "turnId": "turn", "itemId": "i", "delta": "x"}})
+						} else {
+							time.Sleep(100 * time.Millisecond)
+						}
 						send(end)
 					}
 					continue
@@ -140,8 +174,8 @@ func (d keepDaemon) serve(conn net.Conn) {
 			case "turn/interrupt":
 				d.interrupted <- m["params"].(map[string]any)["turnId"].(string)
 			}
-			send(map[string]any{"id": m["id"], "result": result})
-			if m["method"] == "turn/interrupt" || m["method"] == "turn/start" {
+			reply(map[string]any{"id": m["id"], "result": result}, m["method"])
+			if m["method"] != d.late && (m["method"] == "turn/interrupt" || m["method"] == "turn/start") {
 				// A turn ends at once, so that Close does not wait for it.
 				id := "turn"
 				if m["method"] == "turn/start" {

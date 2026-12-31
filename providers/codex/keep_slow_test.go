@@ -44,21 +44,53 @@ func nextText(t *testing.T, ctx context.Context, s *Session, d keepDaemon) {
 	t.Fatalf("no later output, state %s", s.State())
 }
 
-// The reply to the attach waits behind a hook that takes longer than a call may.
+// The replies wait behind a hook that takes longer than a call may; the caller stays.
 func TestKeep_ASlowHookKeepsTheConnection(t *testing.T) {
-	shortCallLimit(t)
+	for name, kind := range map[string]agent.EventKind{"the attach": agent.EventStarted, "a message": agent.EventAccepted} {
+		t.Run(name, func(t *testing.T) {
+			shortCallLimit(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			d := startKeepDaemon(t)
+			s := slowKeep(t, ctx, d, func(e agent.Event) {
+				if e.Kind == kind {
+					time.Sleep(4 * callLimit)
+				}
+			})
+			if err := s.Attach(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Send(ctx, "more"); err != nil {
+				t.Fatal(err)
+			}
+			nextText(t, ctx, s, d)
+		})
+	}
+}
+
+func TestKeep_AnAttachThatIsGivenUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	d := startKeepDaemon(t)
+	kept := make(chan struct{})
 	s := slowKeep(t, ctx, d, func(e agent.Event) {
 		if e.Kind == agent.EventStarted {
-			time.Sleep(4 * callLimit)
+			<-kept
 		}
 	})
+	brief, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stop()
+	if err := s.Attach(brief); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Attach = %v", err)
+	}
+	close(kept)
 	if err := s.Attach(ctx); err != nil {
 		t.Fatal(err)
 	}
 	nextText(t, ctx, s, d)
+	if s.State() != agent.StateBusy {
+		t.Fatalf("state %s", s.State())
+	}
 }
 
 func TestKeep_ACallerThatGivesUp(t *testing.T) {
@@ -91,18 +123,19 @@ func TestKeep_ACallerThatGivesUp(t *testing.T) {
 	nextText(t, ctx, s, d)
 }
 
-// The reader applies what it reads under the session lock, so holding it while Sent is kept
-// keeps the turn from changing under the message.
+// Output that arrives while Sent is being kept stays on the connection until it is kept.
 func TestKeep_NothingIsReadWhileSentIsKept(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	d := startKeepDaemon(t)
 	var s *Session
-	free := false
+	var taken int64
 	s = slowKeep(t, ctx, d, func(e agent.Event) {
-		if e.Kind == agent.EventSent && s.mu.TryLock() {
-			free = true
-			s.mu.Unlock()
+		if e.Kind == agent.EventSent {
+			before := s.rpc.taken.Load()
+			d.delta <- struct{}{}
+			time.Sleep(100 * time.Millisecond)
+			taken = s.rpc.taken.Load() - before
 		}
 	})
 	if err := s.Attach(ctx); err != nil {
@@ -111,8 +144,8 @@ func TestKeep_NothingIsReadWhileSentIsKept(t *testing.T) {
 	if err := s.Send(ctx, "more"); err != nil {
 		t.Fatal(err)
 	}
-	if free {
-		t.Fatal("the reader could take a message in while Sent was kept")
+	if taken != 0 {
+		t.Fatalf("%d messages were taken while Sent was kept", taken)
 	}
 }
 

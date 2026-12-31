@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,10 +34,14 @@ type rpc struct {
 	next    int
 	pending map[string]func(message) error
 	// For a session with a hook (Config.Keep), which holds up the reader.
-	keeps bool
-	lost  func() bool   // the log stopped taking events: dispatch nothing more
-	spent time.Duration // dispatching, without the dispatch that runs now
-	since time.Time     // start of the dispatch that runs now, zero between them
+	keeps  bool
+	lost   func() bool          // the log stopped taking events: take nothing more
+	heldUp func() time.Duration // the time spent keeping so far
+	// gate is held while another goroutine keeps an event: the reader then takes no further
+	// message. One that it was already reading is applied after that, under the session lock.
+	gate    sync.Mutex
+	taken   atomic.Int64 // messages taken off the connection
+	revoked atomic.Bool  // the daemon sends nothing more on it: the reader ends
 	// left is closed once the call that its caller gave up on is over, see settle.
 	left chan struct{}
 }
@@ -45,7 +50,8 @@ type rpc struct {
 var callLimit = 30 * time.Second
 
 func newRPC(s *socket, read func(message, json.RawMessage), closed func(error), opts ...func(*rpc)) *rpc {
-	c := &rpc{s: s, done: make(chan struct{}), pending: make(map[string]func(message) error)}
+	c := &rpc{s: s, done: make(chan struct{}), pending: make(map[string]func(message) error),
+		lost: func() bool { return false }, heldUp: func() time.Duration { return 0 }}
 	for _, o := range opts {
 		o(c)
 	}
@@ -53,28 +59,32 @@ func newRPC(s *socket, read func(message, json.RawMessage), closed func(error), 
 		defer close(c.done)
 		defer c.s.Close()
 		for {
+			// Wait for a message without taking it, then for whoever keeps an event.
+			if _, err := c.s.reader.Peek(1); err != nil {
+				closed(err)
+				return
+			}
+			c.gate.Lock()
+			c.gate.Unlock() //nolint:staticcheck // the gate is only waited for
+			if c.lost() {
+				return
+			}
 			raw, err := c.s.read()
 			if err != nil {
 				closed(err)
 				return
 			}
+			c.taken.Add(1)
 			var msg message
 			if err := json.Unmarshal(raw, &msg); err != nil {
 				closed(err)
 				return
 			}
-			if c.lost != nil && c.lost() {
+			if c.lost() {
 				return
 			}
-			c.mu.Lock()
-			c.since = time.Now()
-			c.mu.Unlock()
 			c.dispatch(msg, raw, read)
-			c.mu.Lock()
-			c.spent += time.Since(c.since)
-			c.since = time.Time{}
-			c.mu.Unlock()
-			if c.lost != nil && c.lost() { // it was lost on this one: close now, not at the next
+			if c.lost() || c.revoked.Load() { // close now, not at the next message
 				return
 			}
 		}
@@ -94,19 +104,6 @@ func (c *rpc) dispatch(msg message, raw json.RawMessage, read func(message, json
 	if f != nil {
 		_ = f(msg)
 	}
-}
-
-// heldUp is how long the reader has spent on what it read; 0 without a hook.
-func (c *rpc) heldUp() time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.keeps {
-		return 0
-	}
-	if c.since.IsZero() {
-		return c.spent
-	}
-	return c.spent + time.Since(c.since)
 }
 
 func (c *rpc) call(ctx context.Context, method string, params any, apply func(json.RawMessage) error) error {
@@ -155,7 +152,9 @@ func (c *rpc) call(ctx context.Context, method string, params any, apply func(js
 		go func() {
 			defer close(left)
 			defer forget()
-			c.await(nil, method, done, start, held)
+			if err, _ := c.await(nil, method, done, start, held); errors.Is(err, context.DeadlineExceeded) {
+				<-c.done // so that whoever settles finds the connection gone
+			}
 		}()
 	}
 	return ctx.Err()
@@ -177,16 +176,17 @@ func (c *rpc) settle(ctx context.Context) error {
 }
 
 // await waits for a reply until the daemon's time is over, which closes the connection;
-// over is false when stop came first. Time that the hook holds the reader is not counted.
+// over is false when stop came first. The one limit runs from start; keeping is not counted.
 func (c *rpc) await(stop <-chan struct{}, method string, done <-chan error, start time.Time, held time.Duration) (err error, over bool) {
-	limit := time.NewTimer(callLimit)
+	rest := func() time.Duration { return callLimit - time.Since(start) + c.heldUp() - held }
+	limit := time.NewTimer(rest())
 	defer limit.Stop()
 	for {
 		select {
 		case err := <-done:
 			return err, true
 		case <-limit.C:
-			if left := callLimit - time.Since(start) + c.heldUp() - held; left > 0 {
+			if left := rest(); left > 0 {
 				limit.Reset(left)
 				continue
 			}
@@ -195,7 +195,12 @@ func (c *rpc) await(stop <-chan struct{}, method string, done <-chan error, star
 		case <-stop:
 			return nil, false
 		case <-c.done:
-			return fmt.Errorf("codex: connection lost awaiting %s", method), true
+			select {
+			case err := <-done: // the reply that ended the reader
+				return err, true
+			default:
+				return fmt.Errorf("codex: connection lost awaiting %s", method), true
+			}
 		}
 	}
 }
