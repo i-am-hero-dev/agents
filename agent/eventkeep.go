@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -17,7 +18,7 @@ const (
 )
 
 type keeping struct {
-	keep     func(Event) error
+	keep     func(context.Context, Event) error
 	patience time.Duration
 	lost     func(error)
 }
@@ -26,18 +27,22 @@ type keeping struct {
 // the log, so a caller can write it somewhere durable. Call it before the
 // first Append. Appends then run one at a time, each waiting for keep, so
 // whatever produces the events waits with it. keep must not call the log or
-// the session, and a call of it that never returns is not cut short.
+// the session.
+//
+// keep has patience (0 or more than a minute: one minute) for one event, the
+// reservation of its seq included (see Reserve), and gets a context that ends
+// with it. A call that has not returned by then is left to itself, and what it
+// returns later counts for nothing.
 //
 // A failed call is tried again with the same event, so a hook that wrote it
 // and still failed sees its Seq twice, and one that gave up may hold an event
-// that was never shown. An event that Reserve drops never reaches the hook:
-// the followers get a gap for it. After patience (0: one minute) of failures
-// the log keeps and shows nothing more: that event and every later one are
-// dropped, Err returns an error wrapping ErrNotKept, Follow channels close,
+// that was never shown. After patience of failures the log keeps and shows
+// nothing more: that event and every later one are dropped, what it kept
+// before stays, Err returns an error wrapping ErrNotKept, Follow channels close,
 // Follow returns that error once nothing is left to read, and lost (if not
 // nil) is called once, on its own goroutine.
-func (l *EventLog) Keep(keep func(Event) error, patience time.Duration, lost func(error)) {
-	if patience <= 0 {
+func (l *EventLog) Keep(keep func(context.Context, Event) error, patience time.Duration, lost func(error)) {
+	if patience <= 0 || patience > keepPatience {
 		patience = keepPatience
 	}
 	l.mu.Lock()
@@ -58,11 +63,19 @@ func (l *EventLog) hook() *keeping {
 	return l.keeping
 }
 
-// keepLocked gives e to the hook, without mu meanwhile; false when e must not
-// be shown. Callers hold mu and keepMu.
+// keepLocked reserves e's seq and gives e to the hook, without mu meanwhile;
+// false when e must not be shown. Callers hold mu and keepMu.
 func (l *EventLog) keepLocked(k *keeping, e Event) bool {
 	l.mu.Unlock()
-	err := k.try(e)
+	err := k.try(func(ctx context.Context) error {
+		if err := l.reserveKept(e.Seq); err != nil {
+			return fmt.Errorf("reserve seq %d: %w", e.Seq, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return k.keep(ctx, e)
+	})
 	l.mu.Lock()
 	if err == nil {
 		return true
@@ -75,14 +88,46 @@ func (l *EventLog) keepLocked(k *keeping, e Event) bool {
 	return false
 }
 
-func (k *keeping) try(e Event) error {
-	deadline := time.Now().Add(k.patience)
+// reserveKept is reserveLocked for a log with a hook, where keepMu lets one
+// Append run at a time: a failure drops nothing, it is tried again.
+func (l *EventLog) reserveKept(seq int64) error {
+	l.mu.Lock()
+	fn, bound, due := l.reserveFn, seq+l.block, l.reserveFn != nil && seq >= l.reserved
+	l.mu.Unlock()
+	if !due {
+		return nil
+	}
+	if err := fn(bound); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reserved = max(l.reserved, bound)
+	return nil
+}
+
+// try runs op until it succeeds, for at most the patience: it does not wait
+// for a call that outlives it.
+func (k *keeping) try(op func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), k.patience)
+	defer cancel()
+	var last error
 	for wait := keepFirstWait; ; wait = min(2*wait, keepMaxWait) {
-		err := k.keep(e)
-		left := time.Until(deadline)
-		if err == nil || left <= 0 {
-			return err
+		done := make(chan error, 1)
+		go func() { done <- op(ctx) }()
+		select {
+		case err := <-done:
+			if err == nil && ctx.Err() == nil {
+				return nil
+			}
+			last = errors.Join(err, ctx.Err())
+		case <-ctx.Done():
+			return errors.Join(last, ctx.Err())
 		}
-		time.Sleep(min(wait, left))
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return last
+		}
 	}
 }

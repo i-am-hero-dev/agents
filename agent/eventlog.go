@@ -95,7 +95,8 @@ func (l *EventLog) ResumeAt(next int64) {
 // skips that seq and forgets what it kept, at once and under the same lock:
 // every cursor from before gets a *GapError (a follower's channel closes)
 // and the UI reloads history instead of missing the event without knowing.
-// The next Append tries to reserve again.
+// The next Append tries to reserve again. A log with a hook (Keep) drops and
+// forgets nothing: the reservation is tried again like the hook.
 func (l *EventLog) Reserve(block int64, fn func(next int64) error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -142,7 +143,7 @@ func (l *EventLog) Append(e Event) Event {
 	if l.notKept != nil {
 		return e
 	}
-	if !l.reserveLocked() {
+	if k == nil && !l.reserveLocked() {
 		// Seq stays 0: e is not published. Skip its seq (never handed out,
 		// so no reservation is needed) and drop what the log keeps, so
 		// every cursor from before is a gap now, with or without a later

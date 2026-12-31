@@ -248,7 +248,7 @@ func (s *Session) Approve(ctx context.Context, id string, d agent.Decision) erro
 		}
 	}
 	s.mu.Unlock()
-	if err != nil {
+	if err != nil && (s.config.Keep == nil || !errors.Is(err, errNotSent)) {
 		_ = c.s.Close()
 	}
 	return err

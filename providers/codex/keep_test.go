@@ -25,16 +25,22 @@ type keepDaemon struct {
 	socket      string
 	delta       chan struct{}
 	interrupted chan string
+	started     chan struct{} // a turn/start came
+	// endBeforeSteer: the turn is over when a steer arrives, and it is refused.
+	endBeforeSteer bool
 }
 
-func startKeepDaemon(t *testing.T) keepDaemon {
+func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "codex-keep-") // a socket path must be short
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2)}
+	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 2), interrupted: make(chan string, 2), started: make(chan struct{}, 2)}
+	for _, o := range opts {
+		o(&d)
+	}
 	listener, err := net.Listen("unix", d.socket)
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +98,15 @@ func (d keepDaemon) serve(conn net.Conn) {
 			switch m["method"] {
 			case "thread/resume":
 				result["thread"] = map[string]any{"id": "thread", "turns": []any{map[string]any{"id": "turn", "status": "inProgress"}}}
+			case "turn/steer":
+				if d.endBeforeSteer {
+					send(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": "completed"}}})
+					send(map[string]any{"id": m["id"], "error": map[string]any{"code": -32600, "message": "no active turn to steer"}})
+					continue
+				}
+			case "turn/start":
+				d.started <- struct{}{}
+				result["turn"] = map[string]any{"id": "next"}
 			case "turn/interrupt":
 				d.interrupted <- m["params"].(map[string]any)["turnId"].(string)
 			}
@@ -142,7 +157,7 @@ func TestSessionEndsWhenAnEventCannotBeKept(t *testing.T) {
 			calls := 0
 			var s *Session
 			s, err := Open(Config{ID: "test", Cwd: t.TempDir(), Socket: d.socket, ThreadID: "thread", KeepPatience: 50 * time.Millisecond,
-				Keep: func(agent.Event) error {
+				Keep: func(context.Context, agent.Event) error {
 					if calls++; calls <= test.keep {
 						return nil
 					}
@@ -163,6 +178,7 @@ func TestSessionEndsWhenAnEventCannotBeKept(t *testing.T) {
 				t.Fatal(err)
 			} else {
 				d.delta <- struct{}{}
+				d.delta <- struct{}{} // queued behind the loss: never dispatched
 			}
 			select {
 			case turn := <-d.interrupted:

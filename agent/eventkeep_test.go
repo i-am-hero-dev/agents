@@ -11,7 +11,7 @@ import (
 func TestKeptBeforeItIsSeen(t *testing.T) {
 	l := NewEventLog(0, 0)
 	var kept []int64
-	l.Keep(func(e Event) error {
+	l.Keep(func(_ context.Context, e Event) error {
 		if seen, _ := l.Since(e.Seq - 1); len(seen) != 0 {
 			t.Errorf("event %d is readable before the hook returned", e.Seq)
 		}
@@ -40,7 +40,7 @@ func TestKeptBeforeItIsSeen(t *testing.T) {
 func TestKeepTriesAgain(t *testing.T) {
 	l := NewEventLog(0, 0)
 	calls := 0
-	l.Keep(func(Event) error {
+	l.Keep(func(context.Context, Event) error {
 		if calls++; calls < 3 {
 			return errors.New("disk full")
 		}
@@ -56,7 +56,7 @@ func TestNotKept(t *testing.T) {
 	full := errors.New("disk full")
 	fail, calls := false, 0
 	lost := make(chan error, 2)
-	l.Keep(func(Event) error {
+	l.Keep(func(context.Context, Event) error {
 		calls++
 		if fail {
 			return full

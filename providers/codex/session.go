@@ -37,11 +37,11 @@ type Config struct {
 	// app-server keeps them while the thread is loaded, so a resume sends none.
 	MCPServers map[string]MCPServer
 	// Keep, when set, sees every event of the session before the log shows it
-	// (see agent.EventLog.Keep). While it fails, the session takes no more of
-	// the daemon's output and its calls wait. After KeepPatience (0: one
-	// minute) it interrupts the turn and ends, StateFailed, with an error
+	// (see agent.EventLog.Keep). While it runs or fails, the session takes no
+	// more of the daemon's output and its calls wait. After KeepPatience (0 or
+	// more than a minute: one minute) it interrupts the turn and ends, StateFailed, with an error
 	// wrapping agent.ErrNotKept.
-	Keep         func(agent.Event) error
+	Keep         func(context.Context, agent.Event) error `json:"-"`
 	KeepPatience time.Duration
 }
 
@@ -128,14 +128,21 @@ func (s *Session) attach(ctx context.Context) error {
 	if current != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	var opts []func(*rpc)
+	dial, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	conn, err := dialSocket(ctx, s.config.Socket)
+	if s.config.Keep == nil {
+		ctx = dial // one limit for the whole attach
+	} else {
+		// The hook may take longer than that; each call still limits the daemon.
+		opts = append(opts, func(c *rpc) { c.keeps, c.lost = true, func() bool { return s.log.Err() != nil } })
+	}
+	conn, err := dialSocket(dial, s.config.Socket)
 	if err != nil {
 		return fmt.Errorf("codex: connect: %w", err)
 	}
 	s.mu.Lock()
-	c := newRPC(conn, s.handle, s.disconnected)
+	c := newRPC(conn, s.handle, s.disconnected, opts...)
 	s.rpc = c
 	s.mu.Unlock()
 	ok := false
@@ -211,7 +218,7 @@ func (s *Session) attach(ctx context.Context) error {
 			strings.HasPrefix(rpcErr.Message, "no rollout found for thread id ") {
 			return fmt.Errorf("%w: %s", ErrNoRollout, id)
 		}
-		return err
+		return errors.Join(s.log.Err(), err)
 	}
 	if err := s.log.Err(); err != nil {
 		return err
@@ -234,23 +241,59 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 	if err := s.attach(ctx); err != nil {
 		return err
 	}
+	// The reader waits for mu, so nothing it reads can change the turn while the
+	// message is kept and shown.
 	s.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
 	c, threadID, turnID, state := s.rpc, s.threadID, s.turnID, s.state
-	s.mu.Unlock()
 	if c == nil {
 		return errors.New("codex: disconnected before send")
 	}
 	method := "turn/start"
-	params := map[string]any{"threadId": threadID, "input": input}
 	if state == agent.StateBusy {
 		if turnID == "" {
 			return errors.New("codex: active turn ID unavailable")
 		}
-		method, params["expectedTurnId"] = "turn/steer", turnID
+		method = "turn/steer"
 	}
 	s.log.Append(agent.Event{Kind: agent.EventSent, Text: text})
 	if err := s.log.Err(); err != nil {
 		return err // a message that nobody can see is not sent
+	}
+	s.mu.Unlock()
+	locked = false
+	err = s.deliver(ctx, c, method, threadID, turnID, input, text)
+	if err != nil && method == "turn/steer" && s.turnOver(c, turnID, err) {
+		// It ended while the message was kept, before the reader could say so.
+		err = s.deliver(ctx, c, "turn/start", threadID, "", input, text)
+	}
+	if err != nil {
+		return errors.Join(s.log.Err(), err)
+	}
+	return nil
+}
+
+// turnOver: the daemon refused a steer and the turn it was for is not running any more.
+func (s *Session) turnOver(c *rpc, turnID string, err error) bool {
+	var rejected *rpcError
+	if s.config.Keep == nil || !errors.As(err, &rejected) || rejected.Code != -32600 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rpc == c && s.turnID != turnID && s.state == agent.StateLive
+}
+
+// deliver asks the daemon to take a message, as a new turn or into turnID.
+func (s *Session) deliver(ctx context.Context, c *rpc, method, threadID, turnID string, input []map[string]any, text string) error {
+	params := map[string]any{"threadId": threadID, "input": input}
+	if method == "turn/steer" {
+		params["expectedTurnId"] = turnID
 	}
 	return c.call(ctx, method, params, func(raw json.RawMessage) error {
 		var response struct {
@@ -295,8 +338,11 @@ func (s *Session) Interrupt(ctx context.Context) error {
 // acknowledgment; a completed turn may send its terminal event just after
 // the same error. Retry only the explicit rejection for this same turn.
 func (s *Session) interrupt(ctx context.Context, c *rpc, threadID, turnID string) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	retry, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if s.config.Keep == nil {
+		ctx = retry
+	}
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	params := map[string]string{"threadId": threadID, "turnId": turnID}
@@ -313,7 +359,7 @@ func (s *Session) interrupt(ctx context.Context, c *rpc, threadID, turnID string
 			return nil
 		}
 		select {
-		case <-ctx.Done():
+		case <-retry.Done():
 			return err
 		case <-tick.C:
 		}

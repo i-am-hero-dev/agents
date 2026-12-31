@@ -19,6 +19,9 @@ import (
 
 const maxMessage = 16 << 20
 
+// errNotSent: the caller's time was over before a byte was written.
+var errNotSent = errors.New("codex: nothing was sent")
+
 // socket implements app-server's local WebSocket transport. The server
 // negotiates neither extensions nor a subprotocol.
 type socket struct {
@@ -130,7 +133,7 @@ func (s *socket) write(ctx context.Context, opcode byte, data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errNotSent, err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
