@@ -215,6 +215,10 @@ func (s *Session) Approve(ctx context.Context, id string, d agent.Decision) erro
 	s.ops.Lock()
 	defer s.ops.Unlock()
 	s.mu.Lock()
+	if err := s.log.Err(); err != nil && d.Allow {
+		s.mu.Unlock()
+		return err // nobody would see what the tool does
+	}
 	a, c := s.pending[id], s.rpc
 	if a == nil || a.outcome != "" || c == nil {
 		s.mu.Unlock()

@@ -51,6 +51,11 @@ type EventLog struct {
 	reserving bool  // a reserveFn call runs (mu is released meanwhile)
 	lastPub   int64 // seq of the newest event ever published (0: none)
 	skipped   bool  // a seq was skipped after a failed reservation
+
+	// Keep (eventkeep.go): keepMu makes the hook see events in seq order.
+	keepMu  sync.Mutex
+	keeping *keeping
+	notKept error
 }
 
 // NewEventLog keeps at most maxCount events and about maxBytes of them
@@ -121,13 +126,22 @@ func (l *EventLog) reserveLocked() bool {
 }
 
 // Append numbers e, stores it and wakes the followers. It returns e with Seq
-// (and Time, if it was zero) set. Appending to a closed log drops e.
+// (and Time, if it was zero) set. Appending to a closed log drops e. An event
+// that was not kept (see Keep) is dropped too and returns with Seq 0.
 func (l *EventLog) Append(e Event) Event {
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
+	k := l.hook()
+	if k != nil {
+		l.keepMu.Lock()
+		defer l.keepMu.Unlock()
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.notKept != nil {
+		return e
+	}
 	if !l.reserveLocked() {
 		// Seq stays 0: e is not published. Skip its seq (never handed out,
 		// so no reservation is needed) and drop what the log keeps, so
@@ -143,6 +157,10 @@ func (l *EventLog) Append(e Event) Event {
 		return e
 	}
 	e.Seq = l.next
+	if k != nil && !l.keepLocked(k, e) {
+		e.Seq = 0
+		return e
+	}
 	l.next++
 	l.lastPub, l.skipped = e.Seq, false
 	if l.seen == nil {
@@ -219,7 +237,8 @@ func (l *EventLog) sinceLocked(after int64) ([]Event, error) {
 }
 
 // Follow replays the events after seq after, then streams new ones as they
-// are appended. The channel closes when ctx ends, the log closes, or the
+// are appended. The channel closes when ctx ends, the log closes or stops
+// taking events (see Keep), or the
 // reader fell so far behind that the next event is gone: then call Follow
 // again with the last seq read, which returns the *GapError. A gap at the
 // start is returned at once.
@@ -228,6 +247,10 @@ func (l *EventLog) Follow(ctx context.Context, after int64) (<-chan Event, error
 	if l.closed {
 		l.mu.Unlock()
 		return nil, ErrLogClosed
+	}
+	if l.notKept != nil && after >= l.next-1 {
+		l.mu.Unlock()
+		return nil, l.notKept // nothing is left and nothing comes
 	}
 	if _, err := l.sinceLocked(after); err != nil {
 		l.mu.Unlock()
@@ -247,11 +270,11 @@ func (l *EventLog) Follow(ctx context.Context, after int64) (<-chan Event, error
 		cursor := after
 		for {
 			l.mu.Lock()
-			for cursor >= l.next-1 && !l.closed && ctx.Err() == nil {
+			for cursor >= l.next-1 && !l.closed && l.notKept == nil && ctx.Err() == nil {
 				l.cond.Wait()
 			}
 			batch, err := l.sinceLocked(cursor)
-			closed := l.closed
+			closed := l.closed || l.notKept != nil
 			l.mu.Unlock()
 			if err != nil || ctx.Err() != nil {
 				return

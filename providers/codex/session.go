@@ -36,6 +36,13 @@ type Config struct {
 	// MCPServers are added to the servers of CODEX_HOME for a new thread. The
 	// app-server keeps them while the thread is loaded, so a resume sends none.
 	MCPServers map[string]MCPServer
+	// Keep, when set, sees every event of the session before the log shows it
+	// (see agent.EventLog.Keep). While it fails, the session takes no more of
+	// the daemon's output and its calls wait. After KeepPatience (0: one
+	// minute) it interrupts the turn and ends, StateFailed, with an error
+	// wrapping agent.ErrNotKept.
+	Keep         func(agent.Event) error
+	KeepPatience time.Duration
 }
 
 type Session struct {
@@ -52,6 +59,10 @@ type Session struct {
 	textItems     map[string]bool
 	pending       map[string]*approval
 	approvalOrder []string
+
+	// Under ops, see endLost.
+	ended        bool
+	interruptErr error
 }
 
 var _ agent.Session = (*Session)(nil)
@@ -68,10 +79,14 @@ func Open(config Config) (*Session, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return &Session{
+	s := &Session{
 		config: config, log: agent.NewEventLog(0, 0), state: agent.StateIdle,
 		threadID: config.ThreadID, pending: make(map[string]*approval), textItems: make(map[string]bool),
-	}, nil
+	}
+	if config.Keep != nil {
+		s.log.Keep(config.Keep, config.KeepPatience, s.notKept)
+	}
+	return s, nil
 }
 
 func (s *Session) ID() string { return s.config.ID }
@@ -107,6 +122,9 @@ func (s *Session) attach(ctx context.Context) error {
 	if state == agent.StateClosed {
 		return ErrClosed
 	}
+	if err := s.log.Err(); err != nil {
+		return err
+	}
 	if current != nil {
 		return nil
 	}
@@ -127,13 +145,7 @@ func (s *Session) attach(ctx context.Context) error {
 			<-c.done
 		}
 	}()
-	if err = c.call(ctx, "initialize", map[string]any{
-		"clientInfo":   map[string]string{"name": "agents", "version": Version},
-		"capabilities": map[string]bool{"experimentalApi": true},
-	}, nil); err != nil {
-		return err
-	}
-	if err = c.write(ctx, map[string]string{"method": "initialized"}); err != nil {
+	if err = c.initialize(ctx); err != nil {
 		return err
 	}
 	method, params := "thread/start", map[string]any{"cwd": s.config.Cwd}
@@ -201,6 +213,9 @@ func (s *Session) attach(ctx context.Context) error {
 		}
 		return err
 	}
+	if err := s.log.Err(); err != nil {
+		return err
+	}
 	ok = true
 	return nil
 }
@@ -234,6 +249,9 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 		method, params["expectedTurnId"] = "turn/steer", turnID
 	}
 	s.log.Append(agent.Event{Kind: agent.EventSent, Text: text})
+	if err := s.log.Err(); err != nil {
+		return err // a message that nobody can see is not sent
+	}
 	return c.call(ctx, method, params, func(raw json.RawMessage) error {
 		var response struct {
 			Turn   turn
@@ -251,7 +269,7 @@ func (s *Session) SendParts(ctx context.Context, parts []agent.Part) error {
 			s.turnID, s.state = response.Turn.ID, agent.StateBusy
 		}
 		s.log.Append(agent.Event{Kind: agent.EventAccepted, Text: text, Steer: method == "turn/steer"})
-		return nil
+		return s.log.Err()
 	})
 }
 
@@ -307,7 +325,11 @@ func (s *Session) interrupt(ctx context.Context, c *rpc, threadID, turnID string
 func (s *Session) Detach() {
 	s.ops.Lock()
 	defer s.ops.Unlock()
-	s.disconnect(agent.StateIdle)
+	state := agent.StateIdle
+	if s.log.Err() != nil {
+		state = agent.StateFailed // the session is over, not free for the next host
+	}
+	s.disconnect(state)
 }
 
 func (s *Session) disconnect(state agent.State) {
@@ -359,6 +381,9 @@ func (s *Session) stop(ctx context.Context) error {
 	if state == agent.StateClosed {
 		return ErrClosed
 	}
+	if s.log.Err() != nil {
+		return s.endLost()
+	}
 	if c == nil {
 		return nil
 	}
@@ -380,6 +405,9 @@ func (s *Session) stop(ctx context.Context) error {
 			select {
 			case _, open := <-events:
 				if !open {
+					if s.log.Err() != nil {
+						return s.endLost()
+					}
 					return errors.New("codex: event stream closed awaiting interruption")
 				}
 			case <-eventsCtx.Done():
@@ -393,14 +421,17 @@ func (s *Session) stop(ctx context.Context) error {
 	s.disconnect(agent.StateIdle)
 	s.log.Append(agent.Event{Kind: agent.EventStopped})
 	s.log.Append(agent.Event{Kind: agent.EventExited})
-	return nil
+	return s.log.Err()
 }
 
 func (s *Session) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	s.ops.Lock()
 	defer s.ops.Unlock()
+	// Wait out a hook that is being retried, so that the time below is for the daemon.
+	s.mu.Lock()
+	s.mu.Unlock() //nolint:staticcheck // the lock is only waited for
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	err := s.stop(ctx)
 	s.disconnect(agent.StateClosed)
 	s.log.Close()

@@ -1,0 +1,186 @@
+package codex
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/i-am-hero-dev/agents/agent"
+)
+
+// keepDaemon is an app-server with one thread whose turn runs. It reports the
+// turns it was told to interrupt and sends a text delta when asked to.
+type keepDaemon struct {
+	socket      string
+	delta       chan struct{}
+	interrupted chan string
+}
+
+func startKeepDaemon(t *testing.T) keepDaemon {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "codex-keep-") // a socket path must be short
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2)}
+	listener, err := net.Listen("unix", d.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go d.serve(conn)
+		}
+	}()
+	return d
+}
+
+func (d keepDaemon) serve(conn net.Conn) {
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	req, err := http.ReadRequest(reader)
+	if err != nil {
+		return
+	}
+	digest := sha1.Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+
+		base64.StdEncoding.EncodeToString(digest[:])+"\r\n\r\n")
+	send := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = conn.Write(append(binary.BigEndian.AppendUint16([]byte{0x81, 126}, uint16(len(b))), b...))
+	}
+	requests := make(chan map[string]any)
+	go func() {
+		defer close(requests)
+		for {
+			m, err := readClientFrame(reader)
+			if err != nil {
+				return
+			}
+			requests <- m
+		}
+	}()
+	for {
+		select {
+		case <-d.delta:
+			send(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thread", "turnId": "turn", "itemId": "i", "delta": "x"}})
+		case m, open := <-requests:
+			if !open {
+				return
+			}
+			if m["id"] == nil {
+				continue
+			}
+			result := map[string]any{}
+			switch m["method"] {
+			case "thread/resume":
+				result["thread"] = map[string]any{"id": "thread", "turns": []any{map[string]any{"id": "turn", "status": "inProgress"}}}
+			case "turn/interrupt":
+				d.interrupted <- m["params"].(map[string]any)["turnId"].(string)
+			}
+			send(map[string]any{"id": m["id"], "result": result})
+		}
+	}
+}
+
+// readClientFrame reads one masked frame of a short message.
+func readClientFrame(r io.Reader) (map[string]any, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	size := int(header[1] & 127)
+	if size == 126 {
+		var n uint16
+		if err := binary.Read(r, binary.BigEndian, &n); err != nil {
+			return nil, err
+		}
+		size = int(n)
+	}
+	data := make([]byte, 4+size)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
+	}
+	for i := range data[4:] {
+		data[4+i] ^= data[i%4]
+	}
+	var m map[string]any
+	return m, json.Unmarshal(data[4:], &m)
+}
+
+// The hook keeps the events of the attach and then fails from keep on.
+func TestSessionEndsWhenAnEventCannotBeKept(t *testing.T) {
+	for name, test := range map[string]struct {
+		keep      int // events that the hook takes
+		dropFirst bool
+	}{
+		"while attaching to a running turn": {keep: 0},
+		"during the turn":                   {keep: 2},
+		"with the connection gone":          {keep: 2, dropFirst: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			d := startKeepDaemon(t)
+			calls := 0
+			var s *Session
+			s, err := Open(Config{ID: "test", Cwd: t.TempDir(), Socket: d.socket, ThreadID: "thread", KeepPatience: 50 * time.Millisecond,
+				Keep: func(agent.Event) error {
+					if calls++; calls <= test.keep {
+						return nil
+					}
+					if test.dropFirst {
+						_ = s.rpc.s.Close() // s.mu is held: the hook runs under it
+					}
+					return errors.New("disk full")
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.Attach(ctx)
+			if test.keep == 0 {
+				if !errors.Is(err, agent.ErrNotKept) {
+					t.Fatalf("attach = %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else {
+				d.delta <- struct{}{}
+			}
+			select {
+			case turn := <-d.interrupted:
+				if turn != "turn" {
+					t.Fatalf("interrupted %q", turn)
+				}
+			case <-ctx.Done():
+				t.Fatal("the turn was not interrupted")
+			}
+			if err := s.Send(ctx, "more"); !errors.Is(err, agent.ErrNotKept) {
+				t.Fatalf("Send after the loss = %v", err)
+			}
+			if s.State() != agent.StateFailed || s.Log().Last() != int64(test.keep) {
+				t.Fatalf("state %s, shown %d events", s.State(), s.Log().Last())
+			}
+			if err := s.Close(); !errors.Is(err, agent.ErrNotKept) {
+				t.Fatalf("Close = %v", err)
+			}
+		})
+	}
+}
