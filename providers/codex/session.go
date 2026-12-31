@@ -502,6 +502,12 @@ func (s *Session) stopAttached(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
+	if state == agent.StateIdle {
+		// No subscription to end: the attach was refused, or an unsubscribe was agreed to
+		// after its caller gave up.
+		s.disconnect(agent.StateIdle)
+		return s.log.Err()
+	}
 	params := map[string]string{"threadId": id}
 	if state == agent.StateBusy {
 		if turnID == "" {

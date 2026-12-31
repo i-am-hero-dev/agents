@@ -44,6 +44,7 @@ type keepDaemon struct {
 	refuse         bool          // and that answer is an error
 	once           chan struct{}
 	release        chan struct{}
+	unsubscribed   chan struct{} // a thread/unsubscribe came
 }
 
 func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
@@ -53,7 +54,7 @@ func startKeepDaemon(t *testing.T, opts ...func(*keepDaemon)) keepDaemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2), started: make(chan struct{}, 2), answered: make(chan struct{}, 2), mute: make(chan struct{}, 1), steered: make(chan struct{}, 2), release: make(chan struct{}), once: make(chan struct{}, 1)}
+	d := keepDaemon{socket: filepath.Join(dir, "s"), delta: make(chan struct{}, 1), interrupted: make(chan string, 2), started: make(chan struct{}, 2), answered: make(chan struct{}, 2), mute: make(chan struct{}, 1), steered: make(chan struct{}, 2), release: make(chan struct{}), once: make(chan struct{}, 1), unsubscribed: make(chan struct{}, 4)}
 	d.once <- struct{}{}
 	d.mute <- struct{}{}
 	for _, o := range opts {
@@ -144,6 +145,8 @@ func (d keepDaemon) serve(conn net.Conn) {
 			}
 			result := map[string]any{}
 			switch m["method"] {
+			case "thread/unsubscribe":
+				d.unsubscribed <- struct{}{}
 			case "thread/resume":
 				turns := []any{map[string]any{"id": "turn", "status": "inProgress"}}
 				if d.idle {

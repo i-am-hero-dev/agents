@@ -36,6 +36,7 @@ func TestKeep_ALateUnsubscribe(t *testing.T) {
 	if len(d.started) != 1 || s.rpc == nil {
 		t.Fatal("the message did not start a turn on a new connection")
 	}
+	nextText(t, ctx, s, d) // the log shows only what the hook kept
 }
 
 func TestKeep_ALateRefusedAttach(t *testing.T) {

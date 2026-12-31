@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `EventLog.Keep` gives every event to a hook before anybody can read it, so a caller can write it somewhere durable. `EventLog.KeepTime` is how long the log has spent keeping. The hook gets a context that ends with its patience (a minute by default and at most), which also covers the seq reservation. When it fails or does not return in that time the log shows nothing more and `Err` wraps `ErrNotKept`. Without a hook nothing changes.
 - Codex: `Config.Keep` and `Config.KeepPatience`. A session whose events cannot be kept interrupts its turn and ends. While the hook holds up the daemon's output at most the message being read is taken from it, calls keep their connection, and a message whose turn ended meanwhile starts a new one.
+- Codex: Stop and Close send no `thread/unsubscribe` when the session has no subscription, such as after an attach that was refused after its caller gave up.
 
 ## [0.0.15] - 2026-12-28
 
