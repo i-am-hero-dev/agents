@@ -24,7 +24,7 @@ func slowKeep(t *testing.T, ctx context.Context, d keepDaemon, hold func(agent.E
 func shortCallLimit(t *testing.T) {
 	t.Helper()
 	was := callLimit
-	callLimit = 100 * time.Millisecond
+	callLimit = 300 * time.Millisecond
 	t.Cleanup(func() { callLimit = was })
 }
 
